@@ -1,24 +1,35 @@
 """GlassRAID: corruption-tolerant archive using systematic Cauchy Reed-Solomon over GF(2^8)."""
 
+import argparse
+import hashlib
+import io
 import math
+import os
+import stat
 import struct
+import sys
+import tarfile
 import zlib
 from collections import Counter
 
-K, M, N = 178, 77, 255
+K, M, N, _MUL_TABLES = 178, 77, 255, {}
 MAGIC, HDR_FMT, PNG_SIG = b"GRD1", ">4sBBBBII", b"\x89PNG\r\n\x1a\n"
-MAX_RAW_BYTES = 64 * 1024 * 1024
-_MUL_TABLES = {}
+MAX_RAW_BYTES, MAX_PACKED_BYTES, MAX_MEMBERS = 64 * 1024 * 1024, 8 * 1024 * 1024, 10000
 
 
 class GlassRAIDError(ValueError):
     """Single custom exception for all expected GlassRAID failures."""
 
 
+def _chk(cond, msg, obj=None):
+    """Raise GlassRAIDError if cond is false, formatting obj with ascii() only on failure."""
+    if not cond:
+        raise GlassRAIDError(msg if obj is None else f"{msg}: {ascii(obj)}")
+
+
 EXP, LOG, _x = [0] * 512, [0] * 256, 1
 for _i in range(255):
-    EXP[_i] = EXP[_i + 255] = _x
-    LOG[_x] = _i
+    EXP[_i], EXP[_i + 255], LOG[_x] = _x, _x, _i
     _x = (_x << 1) ^ (0x11D if _x & 0x80 else 0)
 EXP[510:] = EXP[:2]
 
@@ -30,8 +41,7 @@ def gf_mul(a, b):
 
 def gf_inv(a):
     """Return the multiplicative inverse of a nonzero GF(2^8) element."""
-    if a <= 0 or a >= 256:
-        raise GlassRAIDError(f"gf_inv({a}) undefined")
+    _chk(0 < a < 256, f"gf_inv({a}) undefined")
     return EXP[255 - LOG[a]]
 
 
@@ -44,11 +54,9 @@ def gf_mul_table(coeff):
 
 def _norm_shards(shards, expected, allow_none=False):
     """Validate shard count and equal lengths among present shards."""
-    if len(shards) != expected or (not allow_none and any(s is None for s in shards)):
-        raise GlassRAIDError(f"expected {expected} shards")
+    _chk(len(shards) == expected and (allow_none or None not in shards), f"expected {expected} shards")
     lens = {len(s) for s in shards if s is not None}
-    if len(lens) > 1:
-        raise GlassRAIDError("all shards must have equal length")
+    _chk(len(lens) <= 1, "all shards must have equal length")
     return list(shards), (lens.pop() if lens else 0)
 
 
@@ -67,8 +75,7 @@ class RSCodec:
 
     def __init__(self, k=K, m=M):
         """Initialize codec for k data shards and m parity shards (k + m <= 255)."""
-        if k < 1 or m < 1 or k + m > 255:
-            raise GlassRAIDError(f"invalid RS geometry: k={k}, m={m}")
+        _chk(k >= 1 and m >= 1 and k + m <= 255, f"invalid RS geometry: k={k}, m={m}")
         self.k, self.m, self.n = k, m, k + m
         self.parity = [[gf_inv((k + r) ^ c) for c in range(k)] for r in range(m)]
 
@@ -81,21 +88,17 @@ class RSCodec:
         """Recover the k data shards from k + m shards where missing shards are None."""
         norm, slen = _norm_shards(shards, self.n, allow_none=True)
         missing = [c for c in range(self.k) if norm[c] is None]
-        d = len(missing)
+        d, present = len(missing), [c for c in range(self.k) if norm[c] is not None]
         used_parity = [r for r in range(self.m) if norm[self.k + r] is not None][:d]
-        if len(used_parity) < d:
-            raise GlassRAIDError(f"too many lost shards: need {self.k}")
-        present = [c for c in range(self.k) if norm[c] is not None]
+        _chk(len(used_parity) >= d, f"too many lost shards: need {self.k}")
         rhs = [_dot_bytes(self.parity[r], present, norm, slen, norm[self.k + r]) for r in used_parity]
         mat = [[self.parity[r][c] for c in missing] for r in used_parity]
         for col in range(d):
             piv = next((r for r in range(col, d) if mat[r][col]), -1)
-            if piv < 0:
-                raise GlassRAIDError("singular decoding matrix")
+            _chk(piv >= 0, "singular decoding matrix")
             mat[col], mat[piv], rhs[col], rhs[piv] = mat[piv], mat[col], rhs[piv], rhs[col]
-            if mat[col][col] != 1:
-                tbl = gf_mul_table(gf_inv(mat[col][col]))
-                mat[col], rhs[col] = [tbl[v] for v in mat[col]], rhs[col].translate(tbl)
+            tbl = gf_mul_table(gf_inv(mat[col][col]))
+            mat[col], rhs[col] = [tbl[v] for v in mat[col]], rhs[col].translate(tbl)
             for r in range(d):
                 if r != col and (factor := mat[r][col]):
                     tbl = gf_mul_table(factor)
@@ -118,24 +121,21 @@ def frame_rows(shards, k=K, m=M, stream_len=0):
 
 def unframe_rows(rows):
     """Validate GRD1 row headers/CRCs, resolve geometry by majority vote, and extract shards."""
-    valid = []
+    groups = {}
     for row in rows:
         if len(row) >= 16:
             magic, idx, rk, rm, flags, rlen, rcrc = struct.unpack_from(HDR_FMT, row)
             p = row[16:]
             if (magic == MAGIC and flags == 0 and rk >= 1 <= rm
                     and idx < rk + rm <= 255 and _crc(row[:12], p) == rcrc):
-                valid.append((idx, rk, rm, rlen, p))
-    if not valid:
-        raise GlassRAIDError("no valid GlassRAID rows found")
-    counts = Counter((rk, rm, rlen) for _, rk, rm, rlen, _ in valid)
-    k, m, slen = max(counts, key=lambda g: (counts[g], g[:2] == (K, M)))
-    matched = [(idx, p) for idx, rk, rm, rlen, p in valid if (rk, rm, rlen) == (k, m, slen)]
+                groups.setdefault((rk, rm, rlen), []).append((idx, p))
+    _chk(groups, "no valid GlassRAID rows found")
+    (k, m, slen), matched = max(groups.items(), key=lambda kv: (len(kv[1]), kv[0][:2] == (K, M)))
     exp_len = math.ceil(slen / k) if slen else Counter(len(p) for _, p in matched).most_common(1)[0][0]
     shards = [None] * (k + m)
-    for idx, payload in matched:
-        if len(payload) == exp_len and shards[idx] is None:
-            shards[idx] = payload
+    for idx, p in matched:
+        if len(p) == exp_len and shards[idx] is None:
+            shards[idx] = p
     return k, m, slen, shards
 
 
@@ -146,8 +146,8 @@ def _png_chunk(ctype, data):
 
 def encode_png(rows):
     """Encode equal-length byte rows as an 8-bit grayscale filter-0 PNG image."""
-    if not rows or not rows[0] or any(len(r) != len(rows[0]) for r in rows):
-        raise GlassRAIDError("PNG rows must be non-empty and equal length")
+    _chk(rows and rows[0] and all(len(r) == len(rows[0]) for r in rows),
+         "PNG rows must be non-empty and equal length")
     ihdr = struct.pack(">IIBBBBB", len(rows[0]), len(rows), 8, 0, 0, 0, 0)
     idat = zlib.compress(b"".join(b"\x00" + r for r in rows))
     return PNG_SIG + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
@@ -157,55 +157,188 @@ def _unfilter_row(ftype, scan, prev):
     """Reverse PNG scanline filter 0..4 for 8-bit grayscale (bpp=1)."""
     if ftype == 0:
         return scan
-    if ftype > 4:
-        raise GlassRAIDError("unsupported PNG filter")
+    _chk(ftype <= 4, "unsupported PNG filter")
     out, a, c = bytearray(len(scan)), 0, 0
     for i, (x, b) in enumerate(zip(scan, prev)):
-        if ftype == 4:
-            pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
-            pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
-        else:
-            pred = a if ftype == 1 else (b if ftype == 2 else (a + b) >> 1)
-        a = out[i] = (x + pred) & 0xFF
+        pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+        paeth = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+        a = out[i] = (x + (a, b, (a + b) >> 1, paeth)[ftype - 1]) & 0xFF
         c = b
     return bytes(out)
 
 
 def decode_png(data):
     """Decode an 8-bit grayscale PNG (filters 0..4), validating chunks, CRCs, and raw size."""
-    if data[:8] != PNG_SIG:
-        raise GlassRAIDError("not a PNG file")
-    pos, ihdr, idats, ctype = 8, None, [], None
+    _chk(data[:8] == PNG_SIG, "not a PNG file")
+    pos, w, h, idats, ctype = 8, 0, 0, [], None
     try:
         while pos < len(data):
             length, ctype = struct.unpack_from(">I4s", data, pos)
             end = pos + 12 + length
             (rcrc,), chunk, pos = struct.unpack_from(">I", data, end - 4), data[pos + 8 : end - 4], end
-            if _crc(ctype, chunk) != rcrc:
-                raise GlassRAIDError("PNG chunk CRC mismatch")
+            _chk(_crc(ctype, chunk) == rcrc, "PNG chunk CRC mismatch")
             if ctype == b"IHDR":
-                w, h, *fmt = struct.unpack(">IIBBBBB", chunk)
-                if ihdr or w == 0 or h == 0 or fmt != [8, 0, 0, 0, 0] or h * (1 + w) > MAX_RAW_BYTES:
-                    raise GlassRAIDError("invalid or unsupported IHDR")
-                ihdr = (w, h)
-            elif ihdr is None:
+                nw, nh, *fmt = struct.unpack(">IIBBBBB", chunk)
+                _chk(not w and nw and nh and fmt == [8, 0, 0, 0, 0] and nh * (1 + nw) <= MAX_RAW_BYTES,
+                     "cartridge must be an 8-bit grayscale PNG")
+                w, h = nw, nh
+            elif w == 0:
                 raise GlassRAIDError("missing IHDR chunk")
             elif ctype == b"IDAT":
                 idats.append(chunk)
             elif ctype == b"IEND":
                 break
-        if ihdr is None or ctype != b"IEND" or not idats:
-            raise GlassRAIDError("incomplete PNG stream")
-        width, height = ihdr
-        stride, expected_raw = 1 + width, height * (1 + width)
-        dec = zlib.decompressobj()
-        raw = dec.decompress(b"".join(idats), expected_raw + 1)
-    except (struct.error, zlib.error) as exc:
+        _chk(w and ctype == b"IEND" and idats, "incomplete PNG stream")
+    except struct.error as exc:
         raise GlassRAIDError(f"PNG error: {exc}") from exc
-    if len(raw) != expected_raw or not dec.eof or dec.unconsumed_tail or dec.unused_data:
-        raise GlassRAIDError("corrupt PNG image data")
-    rows, prev = [], b"\x00" * width
-    for off in range(0, expected_raw, stride):
-        prev = _unfilter_row(raw[off], raw[off + 1 : off + stride], prev)
-        rows.append(prev)
-    return width, height, rows
+    s = 1 + w
+    raw, prev = _zdec(b"".join(idats), h * s, exact=True), b"\x00" * w
+    return w, h, [prev := _unfilter_row(raw[o], raw[o + 1 : o + s], prev) for o in range(0, h * s, s)]
+
+
+def _zdec(data, limit, exact=False):
+    """Decompress a zlib stream up to limit bytes, rejecting truncation or trailing data."""
+    try:
+        raw = (dec := zlib.decompressobj()).decompress(data, limit + 1)
+    except zlib.error as exc:
+        raise GlassRAIDError(f"zlib error: {ascii(str(exc))}") from exc
+    bad_len = len(raw) != limit if exact else len(raw) > limit
+    _chk(not bad_len and dec.eof and not dec.unconsumed_tail and not dec.unused_data,
+         "corrupt or oversized compressed data")
+    return raw
+
+
+def _io(path, data=None):
+    """Read or write binary file data, wrapping OSError into GlassRAIDError."""
+    try:
+        with open(path, "rb" if data is None else "wb") as fh:
+            return fh.read() if data is None else fh.write(data)
+    except OSError as exc:
+        raise GlassRAIDError(f"I/O error for {ascii(path)}") from exc
+
+
+def _walk_err(exc):
+    """Convert os.walk OSError into GlassRAIDError."""
+    raise GlassRAIDError(f"cannot read {ascii(exc.filename)}") from exc
+
+
+def pack_dir(src_dir):
+    """Deterministically pack src_dir into a zlib-compressed USTAR archive."""
+    _chk(os.path.isdir(src_dir), "missing directory", src_dir)
+    entries, buf = [], io.BytesIO()
+    for root, dirs, files in os.walk(src_dir, followlinks=False, onerror=_walk_err):
+        dirs[:], files[:] = sorted(dirs), sorted(files)
+        for name in dirs + files:
+            full = os.path.join(root, name)
+            rel, st = os.path.relpath(full, src_dir).replace(os.sep, "/"), os.lstat(full)
+            is_dir = stat.S_ISDIR(st.st_mode)
+            _chk(is_dir or (stat.S_ISREG(st.st_mode) and st.st_size <= MAX_RAW_BYTES),
+                 "invalid or oversized entry", full)
+            entries.append((rel, None if is_dir else _io(full)))
+    _chk(entries, "cannot pack empty folder")
+    try:
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            for rel, data in sorted(entries):
+                ti = tarfile.TarInfo(rel)
+                ti.type = tarfile.DIRTYPE if data is None else tarfile.REGTYPE
+                ti.mode, ti.size = (0o755, 0) if data is None else (0o644, len(data))
+                tf.addfile(ti, None if data is None else io.BytesIO(data))
+    except (ValueError, tarfile.TarError) as exc:
+        raise GlassRAIDError(f"pack error: {ascii(str(exc))}") from exc
+    packed = zlib.compress(buf.getvalue())
+    _chk(len(packed) <= MAX_PACKED_BYTES, "packed archive exceeds 8 MB limit")
+    return packed
+
+
+def unpack_bytes(packed, out_dir):
+    """Validate and extract a zlib-compressed tar archive into an empty directory."""
+    raw = _zdec(packed, MAX_RAW_BYTES)
+    try:
+        _chk(out_dir and not (os.path.lexists(out_dir) and (
+            os.path.islink(out_dir) or not os.path.isdir(out_dir) or os.listdir(out_dir))),
+             "invalid or non-empty directory", out_dir)
+        base_abs, plan, kinds, dirs_needed = os.path.abspath(out_dir), [], {}, set()
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+            for m in tf:
+                is_dir = m.isdir()
+                _chk(len(plan) < MAX_MEMBERS and (is_dir or m.isreg()), "invalid tar member", m.name)
+                parts = (m.name[:-1] if is_dir and m.name.endswith("/") else m.name).split("/")
+                _chk(not (set(parts) & {"", ".", ".."} or "\x00" in m.name or "\\" in m.name
+                          or ":" in parts[0]), "unsafe tar path", m.name)
+                dest, key = os.path.abspath(os.path.join(base_abs, *parts)), "/".join(parts)
+                ancs = {"/".join(parts[:i]) for i in range(1, len(parts))}
+                _chk(os.path.commonpath([base_abs, dest]) == base_abs and dest != base_abs
+                     and key not in kinds and (is_dir or key not in dirs_needed)
+                     and all(kinds.get(a) != "f" for a in ancs), "colliding tar path", m.name)
+                kinds[key], dirs_needed = ("d" if is_dir else "f"), dirs_needed | ancs
+                data = None if is_dir else tf.extractfile(m).read()
+                _chk(data is None or len(data) == m.size, "truncated tar member", m.name)
+                plan.append((dest, data))
+        _chk(plan, "empty tar archive")
+        for dest, data in plan:
+            os.makedirs(dest if data is None else os.path.dirname(dest), exist_ok=True)
+            if data is not None:
+                _io(dest, data)
+    except (tarfile.TarError, EOFError, OSError, AttributeError) as exc:
+        raise GlassRAIDError(f"unpack error: {ascii(str(exc))}") from exc
+    return len(plan)
+
+
+def build_cartridge(src_dir):
+    """Pack src_dir into a SHA-256-verified, RS-protected 8-bit grayscale PNG cartridge."""
+    packed = pack_dir(src_dir)
+    stream = hashlib.sha256(packed).digest() + packed
+    slen, sl = len(stream), math.ceil(len(stream) / K)
+    shards = [stream[i * sl : (i + 1) * sl].ljust(sl, b"\x00") for i in range(K)]
+    return encode_png(frame_rows(RSCodec(K, M).encode(shards), K, M, slen))
+
+
+def open_cartridge(png_bytes):
+    """Decode, RS-recover, and SHA-256-verify a GlassRAID PNG cartridge."""
+    k, m, slen, shards = unframe_rows(decode_png(png_bytes)[2])
+    decoded = RSCodec(k, m).decode(shards)
+    sl = len(decoded[0])
+    _chk(32 <= slen <= k * sl and sl == math.ceil(slen / k) and slen - 32 <= MAX_PACKED_BYTES,
+         "invalid cartridge stream length")
+    stream = b"".join(decoded)[:slen]
+    _chk(hashlib.sha256(stream[32:]).digest() == stream[:32], "SHA-256 verification failed")
+    return stream[32:]
+
+
+def cmd_pack(args):
+    """Pack args.src into an 8-bit grayscale GlassRAID PNG cartridge at args.out."""
+    _io(args.out, build_cartridge(args.src))
+    print(f"packed {ascii(args.src)} -> {ascii(args.out)}")
+
+
+def cmd_unpack(args):
+    """Verify and unpack a GlassRAID PNG cartridge at args.cartridge into args.out."""
+    n = unpack_bytes(open_cartridge(_io(args.cartridge)), args.out)
+    print(f"unpacked {n} entries -> {ascii(args.out)}")
+
+
+def build_parser():
+    """Build CLI argument parser for GlassRAID."""
+    ap = argparse.ArgumentParser(prog="glassraid")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name, func, pos in (("pack", cmd_pack, ("src", "out")), ("unpack", cmd_unpack, ("cartridge", "out"))):
+        sp = sub.add_parser(name)
+        sp.set_defaults(func=func)
+        for arg in pos:
+            sp.add_argument(arg)
+    return ap
+
+
+def main(argv=None):
+    """CLI entrypoint for GlassRAID."""
+    args = build_parser().parse_args(argv)
+    try:
+        args.func(args)
+        return 0
+    except GlassRAIDError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
