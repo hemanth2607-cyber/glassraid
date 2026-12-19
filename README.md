@@ -1,112 +1,186 @@
-# GlassRAID
+<div align="center">
 
-GlassRAID is a Python 3 standard-library-only, corruption-tolerant archive built for the **Code Olympics Winter Championship 2026 (SPRINT Lane)**. It deterministically packs a folder into an 8-bit grayscale PNG ("cartridge") protected by systematic Cauchy Reed-Solomon erasure coding over `GF(2^8)` (`K=178` data rows, `M=77` parity rows, `N=255` total rows) and per-row CRC32 framing, recovering every file byte-for-byte even when up to 77 rows (30.2%) are damaged or blanked.
+<h1>GlassRAID</h1>
 
-## Discipline
+<p>A corruption-tolerant archive: pack a folder into a PNG, lose up to 30% of its rows, get every byte back.</p>
 
-- **Lane:** SPRINT (Python 3 standard library only; no third-party dependencies, no vendored core logic, no external helper scripts).
-- **Line budget:** All production code resides in `glassraid.py` (`<= 300` counted lines via `sprint_count.py`, currently `299` counted lines, max line length `112` chars).
-- **Portability & console safety:** Binary file I/O only (`"rb"` / `"wb"`), ASCII-only console output (`ascii()`-escaped paths), running on both Windows and Linux without assuming cross-platform `zlib` byte identity.
+<p>
+  <img src="https://img.shields.io/badge/Python-3.9%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.9+">
+  <img src="https://img.shields.io/badge/dependencies-stdlib%20only-2E7D32?style=flat-square" alt="stdlib only">
+  <img src="https://img.shields.io/badge/Code%20Olympics%202026-Sprint-1565C0?style=flat-square" alt="Code Olympics 2026 Sprint">
+  <img src="https://img.shields.io/badge/counted%20lines-299%2F300-2E7D32?style=flat-square" alt="counted lines 299/300">
+  <img src="https://img.shields.io/badge/tests-57%20passing-2E7D32?style=flat-square" alt="tests 57 passing">
+</p>
 
-## Requirements
+</div>
 
-- **Python 3.9+** (uses `random.Random.randbytes` in `demo`; standard library only).
+## See it
 
-## Run Commands
+<p align="center">
+  <img src="examples/cartridge.png" alt="Intact GlassRAID cartridge" width="100%">
+  <br>
+  <em>Intact cartridge (640x255, 161,986 bytes, 255/255 rows healthy)</em>
+</p>
 
-Pack a folder into an 8-bit grayscale PNG cartridge (`.png` added automatically; destination defaults to current directory):
+<p align="center">
+  <img src="examples/damaged_contiguous.png" alt="Damaged GlassRAID cartridge with 20% contiguous rows wiped" width="100%">
+  <br>
+  <em>20% of rows destroyed: still fully recoverable (640x255, 129,900 bytes, 204/255 rows healthy)</em>
+</p>
 
-```bash
-python3 glassraid.py pack path/to/folder cartridge
-python3 glassraid.py pack path/to/folder cartridge path/to/dest_dir
+<p align="center">
+  <img src="examples/damaged_scattered.png" alt="Damaged GlassRAID cartridge with 20% scattered rows wiped" width="75%">
+  <br>
+  <em>20% scattered row loss (640x255, 130,028 bytes, 51 rows wiped)</em>
+</p>
+
+## Why this exists
+
+Archives stored on flaky media or passed through lossy pipelines lose blocks, and plain checksums can only tell you that a file is broken. GlassRAID adds systematic Reed-Solomon parity over `GF(2^8)` so any 77 of its 255 rows can vanish and every file still comes back byte-for-byte, verified end-to-end by SHA-256. Each cartridge is a standard 8-bit grayscale PNG you can open, share, inspect, and even re-save losslessly as grayscale.
+
+## Quick start
+
+```text
+$ python3 glassraid.py pack <sample> examples/cartridge
+packed '<sample>' -> '.\\examples/cartridge.png'
+
+$ python3 glassraid.py info examples/cartridge.png
+cartridge: 'examples/cartridge.png' (640x255, k=178, m=77, stream_len=110947)
+rows: 255/255 good, 0 bad
+health: [#####################################################################################] recoverable: yes
+
+$ python3 glassraid.py damage examples/cartridge.png examples/damaged_contiguous.png --percent 20 --contiguous --seed 42
+damaged 51/255 rows -> 'examples/damaged_contiguous.png'
+
+$ python3 glassraid.py info examples/damaged_contiguous.png
+cartridge: 'examples/damaged_contiguous.png' (640x255, k=178, m=77, stream_len=110947)
+rows: 204/255 good, 51 bad
+health: [######################################################..................#############] recoverable: yes
+
+$ python3 glassraid.py unpack examples/damaged_contiguous.png <tmp>/recovered
+unpacked 10 entries -> '<tmp>\\recovered'
+# recursive byte comparison: recovered_equals_sample: True
+
+$ python3 glassraid.py repair examples/damaged_contiguous.png <tmp>/repaired.png
+repaired 'examples/damaged_contiguous.png' -> '<tmp>\\repaired.png'
+# byte comparison: repaired_equals_cartridge: True
+# sha256: f96f2c1fd82a78b84107054d42c034767b857dd30404ead9836d15cbff254538
+
+$ python3 glassraid.py damage examples/cartridge.png <tmp>/too_much.png --percent 35 --contiguous --seed 42
+damaged 90/255 rows -> '<tmp>\\too_much.png'
+
+$ python3 glassraid.py unpack <tmp>/too_much.png <tmp>/should_not_exist
+error: too many lost shards: need 178
+# should_not_exist exists: False
 ```
 
-Inspect a cartridge's geometry, row health bar, and recoverability (read-only):
+## Commands
 
-```bash
-python3 glassraid.py info cartridge.png
+| Command | What it does | Example |
+| --- | --- | --- |
+| `pack` | Pack a folder into a cartridge PNG (`.png` added automatically; destination defaults to `.`). | `python3 glassraid.py pack myfolder cartridge` |
+| `unpack` | Verify and extract a cartridge into a new or empty directory (defaults to `./<stem>`). | `python3 glassraid.py unpack damaged.png recovered` |
+| `info` | Inspect geometry, row health bar, and recoverability without writing anything. | `python3 glassraid.py info damaged.png` |
+| `damage` | Blank a percentage (`0..100`) of pixel rows (scattered or contiguous) and re-encode the PNG. | `python3 glassraid.py damage cartridge.png damaged.png --percent 20 --contiguous --seed 42` |
+| `repair` | Recover a damaged cartridge and rewrite all 255 rows with full redundancy restored (identical on the same machine). | `python3 glassraid.py repair damaged.png fixed.png` |
+| `demo` | Generate a temp sample folder, damage 20% scattered and 20% contiguous, recover, and verify SHA-256. | `python3 glassraid.py demo` |
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph Encode
+    A["Folder"] --> B["Deterministic USTAR tar"]
+    B --> C["zlib compress"]
+    C --> D["Prepend 32B SHA-256"]
+    D --> E["Split into 178 data rows"]
+    E --> F["Cauchy RS adds 77 parity rows"]
+    F --> G["16B GRD1 header + CRC32 per row"]
+    G --> H["8-bit grayscale PNG (255 rows)"]
+  end
+
+  subgraph Decode
+    H2["8-bit grayscale PNG"] --> G2["Parse rows & check CRC32"]
+    G2 -->|"bad CRC = erasure"| F2["RS recover missing data rows"]
+    F2 --> D2["Verify SHA-256"]
+    D2 --> C2["zlib decompress"]
+    C2 --> B2["Validate tar paths & extract"]
+  end
 ```
 
-Simulate row damage (percent `0..100`, scattered or contiguous, optional RNG seed):
+Each PNG scanline stores one 16-byte header followed immediately by its shard payload:
 
-```bash
-python3 glassraid.py damage cartridge.png damaged.png --percent 20 --seed 42
-python3 glassraid.py damage cartridge.png damaged.png --percent 20 --contiguous --seed 42
+```text
++----------+---------+---+---+-------+---------------+-----------+--------------------+
+|  GRD1    | row idx | k | m | flags | stream length |   CRC32   |      payload       |
+| 4 bytes  | 1 byte  |1B |1B | 1B=0  |    4 bytes    |  4 bytes  |  ceil(len / k) B   |
++----------+---------+---+---+-------+---------------+-----------+--------------------+
+|<-------------------- 16-byte big-endian header ---------------->|<-- shard bytes -->|
 ```
 
-Recover and SHA-256-verify a cartridge into a new or empty directory (defaults to `./<cartridge-stem>` in the current directory):
+The CRC32 covers the first 12 header bytes plus the payload. Any row with a bad magic byte, non-zero flags, invalid bounds, or failed CRC32 is treated as an erasure.
 
-```bash
-python3 glassraid.py unpack damaged.png
-python3 glassraid.py unpack damaged.png path/to/output_dir
+## Guarantees and honest limits
+
+| Guarantee | Limit |
+| --- | --- |
+| Recovers any combination of up to `77` lost rows (`30.2%` of `255`). | Losing `>= 78` rows fails cleanly and writes no output. |
+| Protects pixel rows against blanking or corruption inside valid PNG scanlines. | Pixel damage only; corrupting raw PNG signatures, chunk headers/CRCs, or `IDAT` zlib bytes breaks PNG decoding. |
+| Decodes filter-0 output and lossless grayscale PNGs using filters `0..4`. | Cartridges must stay 8-bit grayscale; RGB/RGBA/16-bit or palettized conversions break decoding. |
+| Enforces `8 MiB` packed, `64 MiB` uncompressed tar, and `10000` entry caps symmetrically at pack and unpack. | Oversized folders or archives above those caps are rejected cleanly; very large inputs make very wide images (~46,000 px at 8 MB) that some viewers may struggle to open. |
+| Rejects backslashes and colons in file names at both pack and unpack for Windows safety. | File names containing `\` or `:` cannot be packed. |
+| Packing the same folder twice on the same machine produces identical PNG bytes. | Same-machine determinism only; `zlib` compression output can differ across OSes, architectures, and Python/zlib builds. |
+| Protects integrity with SHA-256 inside the RS-protected stream. | Not encryption; anyone with the cartridge PNG can inspect or unpack its contents. |
+| Validates all members, paths, and SHA-256 in memory before creating output files or directories. | If the disk fills up or an I/O error hits mid-extraction, partial files may remain in the destination directory. |
+| `info` checks row CRCs and stream-length bounds without modifying files. | `recoverable: yes` in `info` means at least `k` rows pass their CRC (and `stream_len` is in range); SHA-256 is verified at `unpack`/`repair`. |
+| Preserves exact case in archived tar names. | On case-insensitive filesystems (Windows, macOS), names differing only by case overwrite each other on unpack. |
+| `repair` rebuilds all 255 rows and restores full 77-row redundancy. | `repair` needs at least `178` good rows, just like `unpack`; otherwise it fails cleanly and writes nothing. |
+
+## Design decisions
+
+- `GF(2^8)` arithmetic uses primitive polynomial `0x11D` with precomputed `EXP` (512) and `LOG` (256) tables.
+- Systematic Cauchy matrix (`gf_inv((k + r) ^ c)`) guarantees every square submatrix of surviving rows is invertible.
+- Cached `bytes.translate` tables and big-endian `int.from_bytes` XOR keep pure-Python RS coding fast without third-party code.
+- Self-describing per-row `GRD1` headers let valid rows resolve `(k, m, stream_len)` by unique-index majority vote.
+- The 32-byte SHA-256 lives inside the RS-protected stream so recovered archives are verified end-to-end before extraction.
+- Decoding, decompression, path checks, and SHA-256 verification all finish in memory before touching disk.
+
+## Testing and Sprint budget
+
+Built for the Code Olympics Winter 2026 Sprint lane: standard library only, with `glassraid.py` within the 300 counted-line limit (max line length 112 characters).
+
+```text
+$ python3 -m unittest discover -s tests -v
+...
+Ran 57 tests in 20.303s
+
+OK
 ```
 
-Recover a damaged cartridge and rewrite it with all 255 rows and full redundancy restored (the repaired file is identical to the original cartridge on the same machine):
-
-```bash
-python3 glassraid.py repair damaged.png fixed.png
+```text
+$ python3 sprint_count.py
+   299  glassraid.py
+   299  TOTAL of 300: inside the limit
+        7 test file(s) not counted
 ```
 
-Run the built-in end-to-end demo in a temporary directory:
+<details>
+<summary>Edge cases covered</summary>
 
-```bash
-python3 glassraid.py demo
-```
+- **Input & capacity:** empty folders, missing or non-directory sources, unreadable directories, pre-read `> 64 MiB` raw tar rejection (including 512-byte padding and 1024-byte EOF trailer), decompression bombs, USTAR path length limits, and pack/unpack symmetry for member count and file names.
+- **Unsafe archives:** symlinks, hardlinks, FIFOs, character/block devices, absolute paths, `..` traversal (Zip-Slip), NUL bytes, duplicate keys, missing parent dirs or file/dir collisions, truncated members, and existing files, symlinks, or non-empty target directories.
+- **Cartridge & CLI:** non-PNG files, corrupt chunk CRCs, `IDAT` before `IHDR`, duplicate/missing `IHDR`/`IEND`, trailing bytes after `IEND` tolerated, unsupported PNG filter bytes, non-GlassRAID grayscale PNGs, majority-geometry disagreement, duplicate-row geometry vote, row CRC failures, `35%` (`90`-row) loss failure, `repair` on unrecoverable/non-cartridge inputs, SHA-256 tamper rejection, invalid `--percent` (`< 0`, `> 100`, `NaN`), and non-ASCII paths with ASCII-only console output.
 
-Run the full unit and end-to-end test suite:
+</details>
 
-```bash
-python3 -m unittest discover -s tests -v
-```
+## Max-size benchmark
 
-Check the Sprint line budget:
+Packing `8,300,000` incompressible random bytes (`8,302,707` packed, `11,902,465`-byte `46661x255` PNG) took `1.292s` on Windows 11 (`Python 3.14.5`).
 
-```bash
-python3 sprint_count.py
-```
+## AI usage
 
-## Design Decisions
+AI coding assistants were used to help draft the architecture, implement `glassraid.py` and the `unittest` suites under `tests/`, and review edge cases and documentation. Every milestone was verified by running `unittest` and `sprint_count.py` directly on the local workspace, and I can explain how each part of the code works.
 
-- **GF(2^8) arithmetic (`0x11D`):** Builds `EXP` (512 entries) and `LOG` (256 entries) tables from primitive polynomial `0x11D` for branch-free `gf_mul` and validated `gf_inv`.
-- **Systematic Cauchy Reed-Solomon `(178, 77, 255)`:** Uses an identity `k x k` top block and a Cauchy parity block `P[r][c] = gf_inv((k + r) ^ c)`, guaranteeing every square submatrix of surviving rows is invertible.
-- **Pure-Python throughput optimization:** Shard scalar multiplication uses cached 256-byte `bytes.translate` tables, and shard XOR accumulation/elimination uses big-endian `int.from_bytes` / `int.to_bytes` (with `0`-skip and `1`-passthrough).
-- **`GRD1` row framing & majority geometry vote:** Each row carries a 16-byte big-endian header (`magic=b"GRD1"`, `row_idx`, `k`, `m`, `flags=0`, `stream_len`, `crc32` over header prefix + payload). Invalid magic/flags/bounds/CRC turns a row into an erasure; surviving valid rows vote on `(k, m, stream_len)`, treating dissenting rows as erasures.
-- **8-bit grayscale PNG codec:** Encodes filter-0 8-bit grayscale PNGs via `struct` + `zlib` + CRC32 chunks, and decodes multi-`IDAT` 8-bit grayscale PNGs with adaptive scanline unfiltering for PNG filter types `0..4`, strict `IHDR`/chunk CRC validation, and `IHDR`-bounded `zlib` decompression.
-- **Deterministic USTAR tar + zlib & pre-write verification:** Packs sorted directory trees into `tarfile.USTAR_FORMAT` with fixed metadata (`0o755`/`0o644`, `mtime=0`, `uid=0`, `gid=0`, empty `uname`/`gname`), prepends the 32-byte SHA-256 digest of the compressed archive, and verifies RS recovery, SHA-256, decompression bounds, tar member cap, path safety, and target directory emptiness in memory before creating any output.
-- **Cartridge repair (`repair`):** `repair` re-seals the recovered archive with the same deterministic layout, so redundancy is restored after damage (like a RAID rebuild).
+---
 
-## Max-Size (~8 MB) Pack Benchmark
-
-Measured once on a ~7.92 MiB incompressible random payload (`8,300,000` bytes packed via `build_cartridge` + binary write):
-
-- **Machine:** Windows 11 (`Windows-11-10.0.26300-SP0`), `Intel64 Family 6 Model 181 Stepping 0, GenuineIntel`, Python `3.14.5`
-- **Packed archive size:** `8,302,707` bytes (`7.92 MiB`, within the `8 MiB` / `8,388,608`-byte packed limit)
-- **Cartridge PNG size & dimensions:** `11,902,465` bytes (`11.35 MiB`), `46661 x 255` (`K=178`, `M=77`)
-- **Elapsed pack time:** `1.292s`
-
-## Honest Limits
-
-- **Capacity limits:** Maximum `8 MiB` (`8,388,608` bytes) compressed archive and `64 MiB` (`67,108,864` bytes) uncompressed tar stream (checked before reading files during `pack` and enforced via bounded `zlib.decompressobj` during `unpack`).
-- **Image format sensitivity:** Cartridges must remain 8-bit grayscale (`IHDR` bit depth 8, color type 0). Lossless grayscale re-saves (including encoders using PNG adaptive filters `0..4`, such as Pillow grayscale PNG output) decode properly, whereas converting to RGB/RGBA, changing bit depth, or palettizing/re-indexing breaks decoding or row framing.
-- **Pixel damage only:** Erasure recovery applies to corrupted or blanked pixel rows inside valid PNG `IDAT` scanlines. Corrupting PNG signatures, `IHDR`, chunk headers/CRCs, or `zlib` stream framing outside pixel data breaks PNG decoding.
-- **Recovery ceiling:** Guaranteed recovery holds up to `m = 77` lost rows (`30.2%` of 255 rows). Losing `>= 78` rows cannot be recovered and fails cleanly without writing output.
-- **Not encryption:** Data is encoded for error resilience and integrity (`SHA-256`), not confidentiality; anyone with the cartridge PNG can inspect or unpack it.
-- **Same-machine determinism only:** Packing the same folder twice on the same machine produces identical PNG bytes, but `zlib` implementations and compression output can differ across OSes, architectures, and Python/zlib builds.
-- **Disk-full mid-extraction:** While all archive decoding, SHA-256, and tar member checks complete in memory before creating outputs, an out-of-space or I/O failure partway through writing multiple extracted files can still leave partial files in the destination directory.
-- **File name restrictions:** File names containing a backslash or colon are rejected at pack time (not extractable on Windows).
-- **Member cap:** Maximum `10000` entries (files plus directories) per archive, enforced at pack and unpack.
-- **`info` recoverability:** `"recoverable"` in `info` means at least `k` rows pass their CRC (and `stream_len` is within bounds); the SHA-256 is verified at unpack.
-- **Case-insensitive filesystems:** On Windows and macOS, names that differ only by case overwrite each other when unpacked.
-- **`repair` threshold:** `repair` needs at least `178` good rows, like `unpack`; otherwise it fails cleanly and writes nothing.
-- **Very wide images at high capacity:** Very large inputs produce very wide images (about `46,000` px at `8 MB`); the data is unaffected but some image viewers may struggle to open them.
-- **Trailing bytes after `IEND`:** Trailing bytes after the PNG `IEND` chunk are tolerated during decoding.
-
-## Edge Cases Covered
-
-- **Input & capacity errors:** Empty folders, missing/non-directory sources, unreadable directories, `> 64 MiB` raw tar size (including tar headers and 512-byte padding + 1024-byte trailer, rejected before reading file data), `> 8 MiB` packed archives, `> 64 MiB` decompression bombs, `> 10000` tar members, and USTAR filename/path length limits (`> 100` / `> 256` bytes).
-- **Unsafe tar & destination protection:** Symlinks, hardlinks, FIFOs, character/block devices, absolute paths, `..` traversal (Zip-Slip), backslashes/drive prefixes, NUL bytes, duplicate keys, missing parent dirs or file-as-ancestor collisions, truncated members, and existing files, symlinks, or non-empty target directories.
-- **Cartridge & CLI edge cases:** Non-PNG files, RGB/RGBA/16-bit PNGs, corrupt chunk CRCs, `IDAT` before `IHDR`, duplicate/missing `IHDR`/`IEND`, trailing bytes after `IEND` tolerated, unsupported PNG filter bytes, non-GlassRAID grayscale PNGs, majority-geometry disagreement, duplicate-row geometry vote, pack/unpack symmetry for member count and file names, row CRC failures, `> 77` row losses (`35%` = `90` rows), repair of unrecoverable and non-cartridge inputs (clean error, no output), SHA-256 tamper rejection, invalid `--percent` (`< 0`, `> 100`, `NaN`), and non-ASCII filenames/paths on Windows and Linux consoles.
-
-## AI-Usage Notes
-
-AI coding assistants were used to help draft the architecture, implement `glassraid.py` and the `unittest` suites under `tests/`, and iterate on line-budget and edge-case fixes. Every milestone, line-count gate (`sprint_count.py`), and test check (`unittest`) was verified directly against executed runs on the local workspace.
+Video demo: <VIDEO_URL>
