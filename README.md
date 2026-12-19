@@ -5,7 +5,7 @@ GlassRAID is a Python 3 standard-library-only, corruption-tolerant archive built
 ## Discipline
 
 - **Lane:** SPRINT (Python 3 standard library only; no third-party dependencies, no vendored core logic, no external helper scripts).
-- **Line budget:** All production code resides in `glassraid.py` (`<= 300` counted lines via `sprint_count.py`, currently `290` counted lines, max line length `<= 110` chars).
+- **Line budget:** All production code resides in `glassraid.py` (`<= 300` counted lines via `sprint_count.py`, currently `300` counted lines, max line length `<= 110` chars).
 - **Portability & console safety:** Binary file I/O only (`"rb"` / `"wb"`), ASCII-only console output (`ascii()`-escaped paths), running on both Windows and Linux without assuming cross-platform `zlib` byte identity.
 
 ## Requirements
@@ -14,10 +14,11 @@ GlassRAID is a Python 3 standard-library-only, corruption-tolerant archive built
 
 ## Run Commands
 
-Pack a folder into an 8-bit grayscale PNG cartridge:
+Pack a folder into an 8-bit grayscale PNG cartridge (`.png` added automatically; destination defaults to current directory):
 
 ```bash
-python3 glassraid.py pack path/to/folder cartridge.png
+python3 glassraid.py pack path/to/folder cartridge
+python3 glassraid.py pack path/to/folder cartridge path/to/dest_dir
 ```
 
 Inspect a cartridge's geometry, row health bar, and recoverability (read-only):
@@ -33,9 +34,10 @@ python3 glassraid.py damage cartridge.png damaged.png --percent 20 --seed 42
 python3 glassraid.py damage cartridge.png damaged.png --percent 20 --contiguous --seed 42
 ```
 
-Recover and SHA-256-verify a cartridge into a new or empty directory:
+Recover and SHA-256-verify a cartridge into a new or empty directory (defaults to `./<cartridge-stem>` in the current directory):
 
 ```bash
+python3 glassraid.py unpack damaged.png
 python3 glassraid.py unpack damaged.png path/to/output_dir
 ```
 

@@ -318,15 +318,18 @@ def damage_png_bytes(png_bytes, percent, contiguous=False, seed=None):
 
 
 def cmd_pack(args):
-    """Pack args.src into an 8-bit grayscale GlassRAID PNG cartridge at args.out."""
-    _io(args.out, build_cartridge(args.src))
-    print(f"packed {ascii(args.src)} -> {ascii(args.out)}")
+    """Pack args.src into args.name(.png) inside args.dest (default current dir)."""
+    name = args.name if args.name.lower().endswith(".png") else args.name + ".png"
+    out = os.path.join(args.dest, name)
+    _io(out, build_cartridge(args.src))
+    print(f"packed {ascii(args.src)} -> {ascii(out)}")
 
 
 def cmd_unpack(args):
-    """Verify and unpack a GlassRAID PNG cartridge at args.cartridge into args.out."""
-    n = unpack_bytes(open_cartridge(_io(args.cartridge)), args.out)
-    print(f"unpacked {n} entries -> {ascii(args.out)}")
+    """Verify and unpack args.cartridge into args.out (default ./<stem>)."""
+    out = args.out or os.path.splitext(os.path.basename(args.cartridge))[0]
+    n = unpack_bytes(open_cartridge(_io(args.cartridge)), out)
+    print(f"unpacked {n} entries -> {ascii(out)}")
 
 
 def cmd_damage(args):
@@ -368,13 +371,16 @@ def build_parser():
     ap = argparse.ArgumentParser(prog="glassraid")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name, func, pos in (
-        ("pack", cmd_pack, "src out"), ("unpack", cmd_unpack, "cartridge out"),
-        ("info", cmd_info, "cartridge"), ("damage", cmd_damage, "src out"), ("demo", cmd_demo, ""),
+        ("pack", cmd_pack, ("src", "name", ("dest", "."))),
+        ("unpack", cmd_unpack, ("cartridge", ("out", None))),
+        ("info", cmd_info, ("cartridge",)),
+        ("damage", cmd_damage, ("src", "out")),
+        ("demo", cmd_demo, ()),
     ):
         sp = sub.add_parser(name)
         sp.set_defaults(func=func)
-        for arg in pos.split():
-            sp.add_argument(arg)
+        for arg in pos:
+            sp.add_argument(arg) if isinstance(arg, str) else sp.add_argument(arg[0], nargs="?", default=arg[1])
         if name == "damage":
             sp.add_argument("--percent", type=float, required=True)
             sp.add_argument("--contiguous", action="store_true")
