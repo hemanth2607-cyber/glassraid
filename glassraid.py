@@ -129,13 +129,13 @@ def unframe_rows(rows):
             p = row[16:]
             if (magic == MAGIC and flags == 0 and rk >= 1 <= rm
                     and idx < rk + rm <= 255 and _crc(row[:12], p) == rcrc):
-                groups.setdefault((rk, rm, rlen), []).append((idx, p))
+                groups.setdefault((rk, rm, rlen), {}).setdefault(idx, p)
     _chk(groups, "no valid GlassRAID rows found")
     (k, m, slen), matched = max(groups.items(), key=lambda kv: (len(kv[1]), kv[0][:2] == (K, M)))
-    exp_len = math.ceil(slen / k) if slen else Counter(len(p) for _, p in matched).most_common(1)[0][0]
+    exp_len = math.ceil(slen / k) if slen else Counter(len(p) for p in matched.values()).most_common(1)[0][0]
     shards = [None] * (k + m)
-    for idx, p in matched:
-        if len(p) == exp_len and shards[idx] is None:
+    for idx, p in matched.items():
+        if len(p) == exp_len:
             shards[idx] = p
     return k, m, slen, shards
 
@@ -187,6 +187,7 @@ def decode_png(data):
             elif ctype == b"IDAT":
                 idats.append(chunk)
             elif ctype == b"IEND":
+                _chk(not chunk and pos == len(data), "invalid IEND chunk")
                 break
         _chk(w and ctype == b"IEND" and idats, "incomplete PNG stream")
     except struct.error as exc:
@@ -230,6 +231,8 @@ def pack_dir(src_dir):
         for name in dirs + files:
             full = os.path.join(root, name)
             rel, st = os.path.relpath(full, src_dir).replace(os.sep, "/"), os.lstat(full)
+            _chk(len(entries) < MAX_MEMBERS, "too many entries, max 10000")
+            _chk(":" not in rel.split("/")[0], "unsafe entry name", rel)
             _chk((is_dir := stat.S_ISDIR(st.st_mode)) or stat.S_ISREG(st.st_mode), "invalid entry", full)
             raw_total += 512 if is_dir else 512 + ((st.st_size + 511) // 512) * 512
             _chk(math.ceil((raw_total + 1024) / tarfile.RECORDSIZE) * tarfile.RECORDSIZE <= MAX_RAW_BYTES,
@@ -340,8 +343,9 @@ def cmd_info(args):
     good = sum(s is not None for s in shards)
     bar = "".join("#" if all(g) else "." for g in (shards[i : i + 3] for i in range(0, len(shards), 3)))
     print(f"cartridge: {ascii(args.cartridge)} ({w}x{h}, k={k}, m={m}, stream_len={slen})")
+    ok = good >= k and 32 <= slen and slen - 32 <= MAX_PACKED_BYTES
     print(f"rows: {good}/{len(shards)} good, {len(shards) - good} bad\n"
-          f"health: [{bar}] recoverable: {'yes' if good >= k else 'no'}")
+          f"health: [{bar}] recoverable: {'yes' if ok else 'no'}")
 
 
 def cmd_demo(args):
