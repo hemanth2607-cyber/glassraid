@@ -42,7 +42,7 @@ Archives stored on flaky media or passed through lossy pipelines lose blocks, an
 
 ```text
 $ python3 glassraid.py pack <sample> examples/cartridge
-packed '<sample>' -> '.\\examples/cartridge.png'
+packed '<sample>' -> './examples/cartridge.png'
 
 $ python3 glassraid.py info examples/cartridge.png
 cartridge: 'examples/cartridge.png' (640x255, k=178, m=77, stream_len=110947)
@@ -58,16 +58,16 @@ rows: 204/255 good, 51 bad
 health: [######################################################..................#############] recoverable: yes
 
 $ python3 glassraid.py unpack examples/damaged_contiguous.png <tmp>/recovered
-unpacked 10 entries -> '<tmp>\\recovered'
+unpacked 10 entries -> '<tmp>/recovered'
 # recursive byte comparison: recovered_equals_sample: True
 
 $ python3 glassraid.py repair examples/damaged_contiguous.png <tmp>/repaired.png
-repaired 'examples/damaged_contiguous.png' -> '<tmp>\\repaired.png'
+repaired 'examples/damaged_contiguous.png' -> '<tmp>/repaired.png'
 # byte comparison: repaired_equals_cartridge: True
 # sha256: f96f2c1fd82a78b84107054d42c034767b857dd30404ead9836d15cbff254538
 
 $ python3 glassraid.py damage examples/cartridge.png <tmp>/too_much.png --percent 35 --contiguous --seed 42
-damaged 90/255 rows -> '<tmp>\\too_much.png'
+damaged 90/255 rows -> '<tmp>/too_much.png'
 
 $ python3 glassraid.py unpack <tmp>/too_much.png <tmp>/should_not_exist
 error: too many lost shards: need 178
