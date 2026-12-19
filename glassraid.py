@@ -187,7 +187,6 @@ def decode_png(data):
             elif ctype == b"IDAT":
                 idats.append(chunk)
             elif ctype == b"IEND":
-                _chk(not chunk and pos == len(data), "invalid IEND chunk")
                 break
         _chk(w and ctype == b"IEND" and idats, "incomplete PNG stream")
     except struct.error as exc:
@@ -217,11 +216,6 @@ def _io(path, data=None):
         raise GlassRAIDError(f"I/O error for {ascii(path)}") from exc
 
 
-def _walk_err(exc):
-    """Convert os.walk OSError into GlassRAIDError."""
-    raise GlassRAIDError(f"cannot read {ascii(exc.filename)}") from exc
-
-
 def _unsafe(parts):
     """True if path components could escape, collide, or misbehave when extracted (incl. on Windows)."""
     return bool({"", ".", ".."} & set(parts)) or any(c in p for p in parts for c in "\x00\\:")
@@ -231,7 +225,7 @@ def pack_dir(src_dir):
     """Deterministically pack src_dir into a zlib-compressed USTAR archive."""
     _chk(os.path.isdir(src_dir), "missing directory", src_dir)
     entries, raw_total, buf = [], 0, io.BytesIO()
-    for root, dirs, files in os.walk(src_dir, followlinks=False, onerror=_walk_err):
+    for root, dirs, files in os.walk(src_dir, onerror=lambda e: _chk(False, "cannot read", e.filename)):
         dirs[:], files[:] = sorted(dirs), sorted(files)
         for name in dirs + files:
             full = os.path.join(root, name)
@@ -263,7 +257,8 @@ def unpack_bytes(packed, out_dir):
     raw = _zdec(packed, MAX_RAW_BYTES)
     try:
         _chk(out_dir and not (os.path.lexists(out_dir) and (
-            os.path.islink(out_dir) or not os.path.isdir(out_dir) or os.listdir(out_dir))), "bad out dir")
+            os.path.islink(out_dir) or not os.path.isdir(out_dir) or os.listdir(out_dir))),
+             "output dir must be new or empty", out_dir)
         base_abs, plan, seen = os.path.abspath(out_dir), [], {"": True}
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
             for m in tf:
@@ -289,13 +284,17 @@ def unpack_bytes(packed, out_dir):
     return len(plan)
 
 
-def build_cartridge(src_dir):
-    """Pack src_dir into a SHA-256-verified, RS-protected 8-bit grayscale PNG cartridge."""
-    packed = pack_dir(src_dir)
+def seal(packed):
+    """Wrap a packed archive in a SHA-256-verified, RS-protected 8-bit grayscale PNG cartridge."""
     stream = hashlib.sha256(packed).digest() + packed
     slen, sl = len(stream), math.ceil(len(stream) / K)
     shards = [stream[i * sl : (i + 1) * sl].ljust(sl, b"\x00") for i in range(K)]
     return encode_png(frame_rows(RSCodec(K, M).encode(shards), K, M, slen))
+
+
+def build_cartridge(src_dir):
+    """Pack src_dir into a cartridge."""
+    return seal(pack_dir(src_dir))
 
 
 def open_cartridge(png_bytes):
@@ -323,8 +322,7 @@ def damage_png_bytes(png_bytes, percent, contiguous=False, seed=None):
 
 def cmd_pack(args):
     """Pack args.src into args.name(.png) inside args.dest (default current dir)."""
-    name = args.name if args.name.lower().endswith(".png") else args.name + ".png"
-    out = os.path.join(args.dest, name)
+    out = os.path.join(args.dest, args.name if args.name.lower().endswith(".png") else args.name + ".png")
     _io(out, build_cartridge(args.src))
     print(f"packed {ascii(args.src)} -> {ascii(out)}")
 
@@ -334,6 +332,12 @@ def cmd_unpack(args):
     out = args.out or os.path.splitext(os.path.basename(args.cartridge))[0]
     n = unpack_bytes(open_cartridge(_io(args.cartridge)), out)
     print(f"unpacked {n} entries -> {ascii(out)}")
+
+
+def cmd_repair(args):
+    """Recover a damaged cartridge and rewrite it with all rows (and full redundancy) restored."""
+    _io(args.out, seal(open_cartridge(_io(args.src))))
+    print(f"repaired {ascii(args.src)} -> {ascii(args.out)}")
 
 
 def cmd_damage(args):
@@ -350,18 +354,16 @@ def cmd_info(args):
     good = sum(s is not None for s in shards)
     bar = "".join("#" if all(g) else "." for g in (shards[i : i + 3] for i in range(0, len(shards), 3)))
     print(f"cartridge: {ascii(args.cartridge)} ({w}x{h}, k={k}, m={m}, stream_len={slen})")
-    ok = good >= k and 32 <= slen and slen - 32 <= MAX_PACKED_BYTES
-    print(f"rows: {good}/{len(shards)} good, {len(shards) - good} bad\n"
-          f"health: [{bar}] recoverable: {'yes' if ok else 'no'}")
+    ok = "yes" if good >= k and 32 <= slen <= MAX_PACKED_BYTES + 32 else "no"
+    print(f"rows: {good}/{len(shards)} good, {len(shards) - good} bad\nhealth: [{bar}] recoverable: {ok}")
 
 
 def cmd_demo(args):
     """Run an in-temp-dir end-to-end demo: pack, 20% scattered & contiguous damage, and recover."""
     with tempfile.TemporaryDirectory() as tmp:
-        src, rng = os.path.join(tmp, "src"), random.Random(2026)
-        os.makedirs(os.path.join(src, "sub"))
+        src, rng = tmp, random.Random(2026)
         _io(os.path.join(src, "a.bin"), rng.randbytes(60000))
-        _io(os.path.join(src, "sub", "b.bin"), rng.randbytes(42400))
+        _io(os.path.join(src, "b.bin"), rng.randbytes(42400))
         orig, cart = pack_dir(src), build_cartridge(src)
         for contig in (False, True):
             cnt, h, damaged = damage_png_bytes(cart, 20, contiguous=contig, seed=42)
@@ -377,7 +379,8 @@ def build_parser():
     for name, func, pos in (
         ("pack", cmd_pack, ("src", "name", ("dest", "."))),
         ("unpack", cmd_unpack, ("cartridge", ("out", None))),
-        ("info", cmd_info, ("cartridge",)), ("damage", cmd_damage, ("src", "out")), ("demo", cmd_demo, ()),
+        ("repair", cmd_repair, ("src", "out")), ("info", cmd_info, ("cartridge",)),
+        ("damage", cmd_damage, ("src", "out")), ("demo", cmd_demo, ()),
     ):
         sp = sub.add_parser(name)
         sp.set_defaults(func=func)

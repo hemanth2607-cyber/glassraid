@@ -5,7 +5,7 @@ GlassRAID is a Python 3 standard-library-only, corruption-tolerant archive built
 ## Discipline
 
 - **Lane:** SPRINT (Python 3 standard library only; no third-party dependencies, no vendored core logic, no external helper scripts).
-- **Line budget:** All production code resides in `glassraid.py` (`<= 300` counted lines via `sprint_count.py`, currently `299` counted lines, max line length `<= 112` chars).
+- **Line budget:** All production code resides in `glassraid.py` (`<= 300` counted lines via `sprint_count.py`, currently `299` counted lines, max line length `112` chars).
 - **Portability & console safety:** Binary file I/O only (`"rb"` / `"wb"`), ASCII-only console output (`ascii()`-escaped paths), running on both Windows and Linux without assuming cross-platform `zlib` byte identity.
 
 ## Requirements
@@ -41,6 +41,12 @@ python3 glassraid.py unpack damaged.png
 python3 glassraid.py unpack damaged.png path/to/output_dir
 ```
 
+Recover a damaged cartridge and rewrite it with all 255 rows and full redundancy restored (the repaired file is identical to the original cartridge on the same machine):
+
+```bash
+python3 glassraid.py repair damaged.png fixed.png
+```
+
 Run the built-in end-to-end demo in a temporary directory:
 
 ```bash
@@ -67,6 +73,7 @@ python3 sprint_count.py
 - **`GRD1` row framing & majority geometry vote:** Each row carries a 16-byte big-endian header (`magic=b"GRD1"`, `row_idx`, `k`, `m`, `flags=0`, `stream_len`, `crc32` over header prefix + payload). Invalid magic/flags/bounds/CRC turns a row into an erasure; surviving valid rows vote on `(k, m, stream_len)`, treating dissenting rows as erasures.
 - **8-bit grayscale PNG codec:** Encodes filter-0 8-bit grayscale PNGs via `struct` + `zlib` + CRC32 chunks, and decodes multi-`IDAT` 8-bit grayscale PNGs with adaptive scanline unfiltering for PNG filter types `0..4`, strict `IHDR`/chunk CRC validation, and `IHDR`-bounded `zlib` decompression.
 - **Deterministic USTAR tar + zlib & pre-write verification:** Packs sorted directory trees into `tarfile.USTAR_FORMAT` with fixed metadata (`0o755`/`0o644`, `mtime=0`, `uid=0`, `gid=0`, empty `uname`/`gname`), prepends the 32-byte SHA-256 digest of the compressed archive, and verifies RS recovery, SHA-256, decompression bounds, tar member cap, path safety, and target directory emptiness in memory before creating any output.
+- **Cartridge repair (`repair`):** `repair` re-seals the recovered archive with the same deterministic layout, so redundancy is restored after damage (like a RAID rebuild).
 
 ## Max-Size (~8 MB) Pack Benchmark
 
@@ -90,12 +97,15 @@ Measured once on a ~7.92 MiB incompressible random payload (`8,300,000` bytes pa
 - **Member cap:** Maximum `10000` entries (files plus directories) per archive, enforced at pack and unpack.
 - **`info` recoverability:** `"recoverable"` in `info` means at least `k` rows pass their CRC (and `stream_len` is within bounds); the SHA-256 is verified at unpack.
 - **Case-insensitive filesystems:** On Windows and macOS, names that differ only by case overwrite each other when unpacked.
+- **`repair` threshold:** `repair` needs at least `178` good rows, like `unpack`; otherwise it fails cleanly and writes nothing.
+- **Very wide images at high capacity:** Very large inputs produce very wide images (about `46,000` px at `8 MB`); the data is unaffected but some image viewers may struggle to open them.
+- **Trailing bytes after `IEND`:** Trailing bytes after the PNG `IEND` chunk are tolerated during decoding.
 
 ## Edge Cases Covered
 
 - **Input & capacity errors:** Empty folders, missing/non-directory sources, unreadable directories, `> 64 MiB` raw tar size (including tar headers and 512-byte padding + 1024-byte trailer, rejected before reading file data), `> 8 MiB` packed archives, `> 64 MiB` decompression bombs, `> 10000` tar members, and USTAR filename/path length limits (`> 100` / `> 256` bytes).
 - **Unsafe tar & destination protection:** Symlinks, hardlinks, FIFOs, character/block devices, absolute paths, `..` traversal (Zip-Slip), backslashes/drive prefixes, NUL bytes, duplicate keys, missing parent dirs or file-as-ancestor collisions, truncated members, and existing files, symlinks, or non-empty target directories.
-- **Cartridge & CLI edge cases:** Non-PNG files, RGB/RGBA/16-bit PNGs, corrupt chunk CRCs, `IDAT` before `IHDR`, duplicate/missing `IHDR`/`IEND`, unsupported PNG filter bytes, non-GlassRAID grayscale PNGs, majority-geometry disagreement, duplicate-row geometry vote, pack/unpack symmetry for member count and file names, row CRC failures, `> 77` row losses (`35%` = `90` rows), SHA-256 tamper rejection, invalid `--percent` (`< 0`, `> 100`, `NaN`), and non-ASCII filenames/paths on Windows and Linux consoles.
+- **Cartridge & CLI edge cases:** Non-PNG files, RGB/RGBA/16-bit PNGs, corrupt chunk CRCs, `IDAT` before `IHDR`, duplicate/missing `IHDR`/`IEND`, trailing bytes after `IEND` tolerated, unsupported PNG filter bytes, non-GlassRAID grayscale PNGs, majority-geometry disagreement, duplicate-row geometry vote, pack/unpack symmetry for member count and file names, row CRC failures, `> 77` row losses (`35%` = `90` rows), repair of unrecoverable and non-cartridge inputs (clean error, no output), SHA-256 tamper rejection, invalid `--percent` (`< 0`, `> 100`, `NaN`), and non-ASCII filenames/paths on Windows and Linux consoles.
 
 ## AI-Usage Notes
 

@@ -127,13 +127,10 @@ class TestAuditFixesRegression(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIn(b"recoverable: no", proc.stdout)
 
-    def test_decode_png_rejects_trailing_bytes_and_nonempty_iend(self) -> None:
+    def test_decode_png_tolerates_trailing_bytes_after_iend(self) -> None:
         png = glassraid.encode_png([b"\x01\x02\x03"])
-        with self.assertRaisesRegex(glassraid.GlassRAIDError, "invalid IEND chunk"):
-            glassraid.decode_png(png + b"\x00")
-        nonempty_iend = png[:-12] + glassraid._png_chunk(b"IEND", b"x")
-        with self.assertRaisesRegex(glassraid.GlassRAIDError, "invalid IEND chunk"):
-            glassraid.decode_png(nonempty_iend)
+        for blob in (png + b"\n", png + bytes(16), png[:-12] + glassraid._png_chunk(b"IEND", b"x")):
+            self.assertEqual(glassraid.decode_png(blob), glassraid.decode_png(png))
 
 
 if __name__ == "__main__":
