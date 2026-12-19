@@ -5,10 +5,12 @@ import hashlib
 import io
 import math
 import os
+import random
 import stat
 import struct
 import sys
 import tarfile
+import tempfile
 import zlib
 from collections import Counter
 
@@ -41,7 +43,7 @@ def gf_mul(a, b):
 
 def gf_inv(a):
     """Return the multiplicative inverse of a nonzero GF(2^8) element."""
-    _chk(0 < a < 256, f"gf_inv({a}) undefined")
+    _chk(not isinstance(a, bool) and isinstance(a, int) and 0 < a < 256, f"gf_inv({a}) undefined")
     return EXP[255 - LOG[a]]
 
 
@@ -75,7 +77,7 @@ class RSCodec:
 
     def __init__(self, k=K, m=M):
         """Initialize codec for k data shards and m parity shards (k + m <= 255)."""
-        _chk(k >= 1 and m >= 1 and k + m <= 255, f"invalid RS geometry: k={k}, m={m}")
+        _chk(type(k) is int and type(m) is int and k > 0 and m > 0 and k + m <= 255, "invalid RS geometry")
         self.k, self.m, self.n = k, m, k + m
         self.parity = [[gf_inv((k + r) ^ c) for c in range(k)] for r in range(m)]
 
@@ -94,8 +96,7 @@ class RSCodec:
         rhs = [_dot_bytes(self.parity[r], present, norm, slen, norm[self.k + r]) for r in used_parity]
         mat = [[self.parity[r][c] for c in missing] for r in used_parity]
         for col in range(d):
-            piv = next((r for r in range(col, d) if mat[r][col]), -1)
-            _chk(piv >= 0, "singular decoding matrix")
+            piv = next(r for r in range(col, d) if mat[r][col])
             mat[col], mat[piv], rhs[col], rhs[piv] = mat[piv], mat[col], rhs[piv], rhs[col]
             tbl = gf_mul_table(gf_inv(mat[col][col]))
             mat[col], rhs[col] = [tbl[v] for v in mat[col]], rhs[col].translate(tbl)
@@ -146,8 +147,7 @@ def _png_chunk(ctype, data):
 
 def encode_png(rows):
     """Encode equal-length byte rows as an 8-bit grayscale filter-0 PNG image."""
-    _chk(rows and rows[0] and all(len(r) == len(rows[0]) for r in rows),
-         "PNG rows must be non-empty and equal length")
+    _chk(rows and rows[0] and all(len(r) == len(rows[0]) for r in rows), "invalid PNG rows")
     ihdr = struct.pack(">IIBBBBB", len(rows[0]), len(rows), 8, 0, 0, 0, 0)
     idat = zlib.compress(b"".join(b"\x00" + r for r in rows))
     return PNG_SIG + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
@@ -203,8 +203,7 @@ def _zdec(data, limit, exact=False):
     except zlib.error as exc:
         raise GlassRAIDError(f"zlib error: {ascii(str(exc))}") from exc
     bad_len = len(raw) != limit if exact else len(raw) > limit
-    _chk(not bad_len and dec.eof and not dec.unconsumed_tail and not dec.unused_data,
-         "corrupt or oversized compressed data")
+    _chk(not bad_len and dec.eof and not dec.unconsumed_tail and not dec.unused_data, "bad compressed data")
     return raw
 
 
@@ -225,15 +224,16 @@ def _walk_err(exc):
 def pack_dir(src_dir):
     """Deterministically pack src_dir into a zlib-compressed USTAR archive."""
     _chk(os.path.isdir(src_dir), "missing directory", src_dir)
-    entries, buf = [], io.BytesIO()
+    entries, raw_total, buf = [], 0, io.BytesIO()
     for root, dirs, files in os.walk(src_dir, followlinks=False, onerror=_walk_err):
         dirs[:], files[:] = sorted(dirs), sorted(files)
         for name in dirs + files:
             full = os.path.join(root, name)
             rel, st = os.path.relpath(full, src_dir).replace(os.sep, "/"), os.lstat(full)
-            is_dir = stat.S_ISDIR(st.st_mode)
-            _chk(is_dir or (stat.S_ISREG(st.st_mode) and st.st_size <= MAX_RAW_BYTES),
-                 "invalid or oversized entry", full)
+            _chk((is_dir := stat.S_ISDIR(st.st_mode)) or stat.S_ISREG(st.st_mode), "invalid entry", full)
+            raw_total += 512 if is_dir else 512 + ((st.st_size + 511) // 512) * 512
+            _chk(math.ceil((raw_total + 1024) / tarfile.RECORDSIZE) * tarfile.RECORDSIZE <= MAX_RAW_BYTES,
+                 "folder too large, max 64 MB before compression")
             entries.append((rel, None if is_dir else _io(full)))
     _chk(entries, "cannot pack empty folder")
     try:
@@ -255,9 +255,8 @@ def unpack_bytes(packed, out_dir):
     raw = _zdec(packed, MAX_RAW_BYTES)
     try:
         _chk(out_dir and not (os.path.lexists(out_dir) and (
-            os.path.islink(out_dir) or not os.path.isdir(out_dir) or os.listdir(out_dir))),
-             "invalid or non-empty directory", out_dir)
-        base_abs, plan, kinds, dirs_needed = os.path.abspath(out_dir), [], {}, set()
+            os.path.islink(out_dir) or not os.path.isdir(out_dir) or os.listdir(out_dir))), "bad out dir")
+        base_abs, plan, seen = os.path.abspath(out_dir), [], {"": True}
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
             for m in tf:
                 is_dir = m.isdir()
@@ -265,12 +264,11 @@ def unpack_bytes(packed, out_dir):
                 parts = (m.name[:-1] if is_dir and m.name.endswith("/") else m.name).split("/")
                 _chk(not (set(parts) & {"", ".", ".."} or "\x00" in m.name or "\\" in m.name
                           or ":" in parts[0]), "unsafe tar path", m.name)
-                dest, key = os.path.abspath(os.path.join(base_abs, *parts)), "/".join(parts)
-                ancs = {"/".join(parts[:i]) for i in range(1, len(parts))}
+                dest = os.path.abspath(os.path.join(base_abs, *parts))
+                key, parent = "/".join(parts), "/".join(parts[:-1])
                 _chk(os.path.commonpath([base_abs, dest]) == base_abs and dest != base_abs
-                     and key not in kinds and (is_dir or key not in dirs_needed)
-                     and all(kinds.get(a) != "f" for a in ancs), "colliding tar path", m.name)
-                kinds[key], dirs_needed = ("d" if is_dir else "f"), dirs_needed | ancs
+                     and key not in seen and seen.get(parent) is True, "colliding tar path", m.name)
+                seen[key] = is_dir
                 data = None if is_dir else tf.extractfile(m).read()
                 _chk(data is None or len(data) == m.size, "truncated tar member", m.name)
                 plan.append((dest, data))
@@ -298,11 +296,22 @@ def open_cartridge(png_bytes):
     k, m, slen, shards = unframe_rows(decode_png(png_bytes)[2])
     decoded = RSCodec(k, m).decode(shards)
     sl = len(decoded[0])
-    _chk(32 <= slen <= k * sl and sl == math.ceil(slen / k) and slen - 32 <= MAX_PACKED_BYTES,
-         "invalid cartridge stream length")
+    _chk(32 <= slen and sl == math.ceil(slen / k) and slen - 32 <= MAX_PACKED_BYTES, "bad stream length")
     stream = b"".join(decoded)[:slen]
     _chk(hashlib.sha256(stream[32:]).digest() == stream[:32], "SHA-256 verification failed")
     return stream[32:]
+
+
+def damage_png_bytes(png_bytes, percent, contiguous=False, seed=None):
+    """Blank percent of rows (scattered or contiguous) in a GlassRAID PNG and re-encode."""
+    _chk(not isinstance(percent, bool) and 0.0 <= percent <= 100.0, "percent must be 0..100")
+    w, h, rows = decode_png(png_bytes)
+    unframe_rows(rows)
+    cnt, rng = min(h, math.ceil(h * percent / 100.0)), random.Random(seed)
+    start = rng.randint(0, h - cnt) if contiguous else 0
+    for idx in range(start, start + cnt) if contiguous else rng.sample(range(h), cnt):
+        rows[idx] = b"\x00" * w
+    return cnt, h, encode_png(rows)
 
 
 def cmd_pack(args):
@@ -317,15 +326,55 @@ def cmd_unpack(args):
     print(f"unpacked {n} entries -> {ascii(args.out)}")
 
 
+def cmd_damage(args):
+    """Blank a percentage of rows in args.src and write the damaged PNG to args.out."""
+    cnt, h, out = damage_png_bytes(_io(args.src), args.percent, args.contiguous, args.seed)
+    _io(args.out, out)
+    print(f"damaged {cnt}/{h} rows -> {ascii(args.out)}")
+
+
+def cmd_info(args):
+    """Inspect a GlassRAID PNG cartridge and print geometry, health bar, and recoverability."""
+    w, h, rows = decode_png(_io(args.cartridge))
+    k, m, slen, shards = unframe_rows(rows)
+    good = sum(s is not None for s in shards)
+    bar = "".join("#" if all(g) else "." for g in (shards[i : i + 3] for i in range(0, len(shards), 3)))
+    print(f"cartridge: {ascii(args.cartridge)} ({w}x{h}, k={k}, m={m}, stream_len={slen})")
+    print(f"rows: {good}/{len(shards)} good, {len(shards) - good} bad\n"
+          f"health: [{bar}] recoverable: {'yes' if good >= k else 'no'}")
+
+
+def cmd_demo(args):
+    """Run an in-temp-dir end-to-end demo: pack, 20% scattered & contiguous damage, and recover."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src, rng = os.path.join(tmp, "src"), random.Random(2026)
+        os.makedirs(os.path.join(src, "sub"))
+        _io(os.path.join(src, "a.bin"), rng.randbytes(60000))
+        _io(os.path.join(src, "sub", "b.bin"), rng.randbytes(42400))
+        orig, cart = pack_dir(src), build_cartridge(src)
+        for contig in (False, True):
+            cnt, h, damaged = damage_png_bytes(cart, 20, contiguous=contig, seed=42)
+            _chk(open_cartridge(damaged) == orig, "demo recovery failed")
+            print(f"demo {'contiguous' if contig else 'scattered'}: recovered {cnt}/{h} rows")
+        print(f"demo ok: sha256={hashlib.sha256(orig).hexdigest()}")
+
+
 def build_parser():
     """Build CLI argument parser for GlassRAID."""
     ap = argparse.ArgumentParser(prog="glassraid")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name, func, pos in (("pack", cmd_pack, ("src", "out")), ("unpack", cmd_unpack, ("cartridge", "out"))):
+    for name, func, pos in (
+        ("pack", cmd_pack, "src out"), ("unpack", cmd_unpack, "cartridge out"),
+        ("info", cmd_info, "cartridge"), ("damage", cmd_damage, "src out"), ("demo", cmd_demo, ""),
+    ):
         sp = sub.add_parser(name)
         sp.set_defaults(func=func)
-        for arg in pos:
+        for arg in pos.split():
             sp.add_argument(arg)
+        if name == "damage":
+            sp.add_argument("--percent", type=float, required=True)
+            sp.add_argument("--contiguous", action="store_true")
+            sp.add_argument("--seed", type=int, default=None)
     return ap
 
 
@@ -335,8 +384,8 @@ def main(argv=None):
     try:
         args.func(args)
         return 0
-    except GlassRAIDError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    except (GlassRAIDError, OSError) as exc:
+        print(f"error: {str(exc).encode('ascii', 'replace').decode('ascii')}", file=sys.stderr)
         return 1
 
 

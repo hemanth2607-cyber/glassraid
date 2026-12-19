@@ -1,5 +1,7 @@
 """Black-box Milestone 3 tests for pack, unpack, damage recovery, and CLI failures."""
 
+from __future__ import annotations
+
 import hashlib
 import inspect
 import io
@@ -12,6 +14,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zlib
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -435,6 +438,37 @@ class TestCLIFailureCases(_CLITestMixin):
                 glassraid.pack_dir(src)
 
             out_png = os.path.join(tmp, "too_big.png")
+            proc = _run_cli("pack", src, out_png)
+            self.assert_cli_failure(proc, absent_path=out_png)
+
+    def test_pack_two_40mb_zero_files_fails_at_pack_before_reading(self) -> None:
+        chunk_size = 40 * 1024 * 1024
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "oversized_zeros")
+            os.makedirs(src)
+            first = os.path.join(src, "zeros_a.bin")
+            second = os.path.join(src, "zeros_b.bin")
+            for path in (first, second):
+                with open(path, "wb") as fh:
+                    fh.seek(chunk_size - 1)
+                    fh.write(b"\x00")
+                self.assertEqual(os.lstat(path).st_size, chunk_size)
+
+            opened_paths: list[str] = []
+            real_open = open
+
+            def tracking_open(file, *args, **kwargs):
+                opened_paths.append(os.path.abspath(os.fspath(file)))
+                return real_open(file, *args, **kwargs)
+
+            with mock.patch("builtins.open", side_effect=tracking_open):
+                with self.assertRaises(GlassRAIDError):
+                    glassraid.pack_dir(src)
+
+            self.assertNotIn(os.path.abspath(second), opened_paths)
+            self.assertLessEqual(len(opened_paths), 1)
+
+            out_png = os.path.join(tmp, "zeros_80mb.png")
             proc = _run_cli("pack", src, out_png)
             self.assert_cli_failure(proc, absent_path=out_png)
 
