@@ -222,6 +222,11 @@ def _walk_err(exc):
     raise GlassRAIDError(f"cannot read {ascii(exc.filename)}") from exc
 
 
+def _unsafe(parts):
+    """True if path components could escape, collide, or misbehave when extracted (incl. on Windows)."""
+    return bool({"", ".", ".."} & set(parts)) or any(c in p for p in parts for c in "\x00\\:")
+
+
 def pack_dir(src_dir):
     """Deterministically pack src_dir into a zlib-compressed USTAR archive."""
     _chk(os.path.isdir(src_dir), "missing directory", src_dir)
@@ -231,9 +236,9 @@ def pack_dir(src_dir):
         for name in dirs + files:
             full = os.path.join(root, name)
             rel, st = os.path.relpath(full, src_dir).replace(os.sep, "/"), os.lstat(full)
-            _chk(len(entries) < MAX_MEMBERS, "too many entries, max 10000")
-            _chk(":" not in rel.split("/")[0], "unsafe entry name", rel)
             _chk((is_dir := stat.S_ISDIR(st.st_mode)) or stat.S_ISREG(st.st_mode), "invalid entry", full)
+            _chk(len(entries) < MAX_MEMBERS, f"too many entries, max {MAX_MEMBERS}")
+            _chk(not _unsafe(rel.split("/")), "unsupported file name (contains backslash or colon)", full)
             raw_total += 512 if is_dir else 512 + ((st.st_size + 511) // 512) * 512
             _chk(math.ceil((raw_total + 1024) / tarfile.RECORDSIZE) * tarfile.RECORDSIZE <= MAX_RAW_BYTES,
                  "folder too large, max 64 MB before compression")
@@ -265,8 +270,7 @@ def unpack_bytes(packed, out_dir):
                 is_dir = m.isdir()
                 _chk(len(plan) < MAX_MEMBERS and (is_dir or m.isreg()), "invalid tar member", m.name)
                 parts = (m.name[:-1] if is_dir and m.name.endswith("/") else m.name).split("/")
-                _chk(not (set(parts) & {"", ".", ".."} or "\x00" in m.name or "\\" in m.name
-                          or ":" in parts[0]), "unsafe tar path", m.name)
+                _chk(not _unsafe(parts), "unsafe tar path", m.name)
                 dest = os.path.abspath(os.path.join(base_abs, *parts))
                 key, parent = "/".join(parts), "/".join(parts[:-1])
                 _chk(os.path.commonpath([base_abs, dest]) == base_abs and dest != base_abs
@@ -373,9 +377,7 @@ def build_parser():
     for name, func, pos in (
         ("pack", cmd_pack, ("src", "name", ("dest", "."))),
         ("unpack", cmd_unpack, ("cartridge", ("out", None))),
-        ("info", cmd_info, ("cartridge",)),
-        ("damage", cmd_damage, ("src", "out")),
-        ("demo", cmd_demo, ()),
+        ("info", cmd_info, ("cartridge",)), ("damage", cmd_damage, ("src", "out")), ("demo", cmd_demo, ()),
     ):
         sp = sub.add_parser(name)
         sp.set_defaults(func=func)

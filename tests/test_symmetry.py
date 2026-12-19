@@ -1,0 +1,155 @@
+"""Symmetry regression tests ensuring pack_dir and unpack_bytes enforce the same rules."""
+
+from __future__ import annotations
+
+import io
+import os
+import random
+import struct
+import tarfile
+import tempfile
+import unittest
+import zlib
+from unittest import mock
+
+import glassraid
+
+
+def _make_ustar_bytes(names: list[str]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        for name in names:
+            ti = tarfile.TarInfo(name)
+            ti.type = tarfile.REGTYPE
+            ti.mode = 0o644
+            ti.size = 1
+            tf.addfile(ti, io.BytesIO(b"x"))
+    return zlib.compress(buf.getvalue())
+
+
+class TestPackUnpackSymmetry(unittest.TestCase):
+    """Tests that pack_dir, unpack_bytes, and unframe_rows stay symmetric and safe."""
+
+    def test_1_member_cap_10000_round_trips_and_10001_fails_at_pack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src_ok = os.path.join(tmp, "ok")
+            os.makedirs(src_ok)
+            for i in range(glassraid.MAX_MEMBERS):
+                with open(os.path.join(src_ok, f"f{i:05d}"), "wb") as fh:
+                    pass
+            packed = glassraid.pack_dir(src_ok)
+            out_dir = os.path.join(tmp, "out")
+            self.assertEqual(glassraid.unpack_bytes(packed, out_dir), glassraid.MAX_MEMBERS)
+
+            src_bad = os.path.join(tmp, "bad")
+            os.makedirs(src_bad)
+            names = [f"f{i:05d}" for i in range(glassraid.MAX_MEMBERS + 1)]
+            fake_st = os.stat_result((0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+            with (
+                mock.patch("os.walk", return_value=[(src_bad, [], names)]),
+                mock.patch("os.lstat", return_value=fake_st),
+                mock.patch("glassraid._io", return_value=b""),
+            ):
+                with self.assertRaisesRegex(glassraid.GlassRAIDError, "too many entries"):
+                    glassraid.pack_dir(src_bad)
+
+    def test_2_pack_rejects_colon_and_backslash_names_anywhere(self) -> None:
+        cases = [
+            ("foo:bar.txt", None),
+            ("foo:bar.txt", "sub"),
+            ("f", "a:b"),
+            ("a\\b.txt", None),
+            ("a\\b.txt", "sub"),
+        ]
+        fake_st_file = os.stat_result((0o100644, 0, 0, 1, 0, 0, 1, 0, 0, 0))
+        fake_st_dir = os.stat_result((0o040755, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+        def _fake_lstat(path: str) -> os.stat_result:
+            return fake_st_dir if path.endswith(("sub", "a:b")) else fake_st_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for fname, sub in cases:
+                with self.subTest(fname=fname, sub=sub):
+                    walk_rows = (
+                        [(tmp, [], [fname])]
+                        if sub is None
+                        else [(tmp, [sub], []), (os.path.join(tmp, sub), [], [fname])]
+                    )
+                    rel = fname if sub is None else f"{sub}/{fname}"
+                    # Simulate POSIX relpath so Windows ntpath doesn't treat '\\' as sep or 'a:' as drive.
+                    with (
+                        mock.patch("os.walk", return_value=walk_rows),
+                        mock.patch("os.lstat", side_effect=_fake_lstat),
+                        mock.patch("os.path.relpath", return_value=rel),
+                        mock.patch("os.sep", "/"),
+                        mock.patch("glassraid._io", return_value=b"x"),
+                    ):
+                        with self.assertRaisesRegex(
+                            glassraid.GlassRAIDError, "unsupported file name"
+                        ):
+                            glassraid.pack_dir(tmp)
+
+    def test_3_portable_odd_names_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            os.makedirs(src)
+            files = {
+                "my file.txt": b"space",
+                "-rf": b"dash",
+                ".hidden": b"dot",
+                "..foo": b"twodots",
+                "cafe\u0301-with-accent": b"accent",
+                os.path.join("\u4e2d\u6587", "\u03b1\u03b2.txt"): b"cjk-greek",
+                os.path.join("a b", "c d.txt"): b"nested-space",
+            }
+            for rel, data in files.items():
+                full = os.path.join(src, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "wb") as fh:
+                    fh.write(data)
+            packed = glassraid.pack_dir(src)
+            out = os.path.join(tmp, "out")
+            glassraid.unpack_bytes(packed, out)
+            for rel, expected in files.items():
+                with open(os.path.join(out, rel), "rb") as fh:
+                    self.assertEqual(fh.read(), expected, f"mismatch for {ascii(rel)}")
+
+    def test_4_unpack_rejects_crafted_unsafe_tar_names_without_output(self) -> None:
+        bad_names = [
+            "a:b",
+            "sub/a:b",
+            "a\\b",
+            "sub/a\\b",
+            "../x",
+            "/abs",
+            "a//b",
+            "a/./b",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in bad_names:
+                with self.subTest(name=name):
+                    packed = _make_ustar_bytes([name])
+                    out = os.path.join(tmp, f"out_{len(name)}_{hash(name) & 0xFFFF}")
+                    with self.assertRaises(glassraid.GlassRAIDError):
+                        glassraid.unpack_bytes(packed, out)
+                    self.assertFalse(os.path.lexists(out))
+
+    def test_5_duplicate_bogus_rows_cannot_win_geometry_vote(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            os.makedirs(src)
+            rng = random.Random(1234)
+            with open(os.path.join(src, "data.bin"), "wb") as fh:
+                fh.write(rng.randbytes(20000))
+            orig_packed = glassraid.pack_dir(src)
+            cart = glassraid.build_cartridge(src)
+            w, _h, rows = glassraid.decode_png(cart)
+            payload = b"\x00" * (w - 16)
+            hdr = struct.pack(">4sBBBBI", b"GRD1", 0, 3, 2, 0, 99)
+            bogus_row = hdr + struct.pack(">I", glassraid._crc(hdr, payload)) + payload
+            polluted = glassraid.encode_png(rows + [bogus_row] * 300)
+            self.assertEqual(glassraid.open_cartridge(polluted), orig_packed)
+
+
+if __name__ == "__main__":
+    unittest.main()

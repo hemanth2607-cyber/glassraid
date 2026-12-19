@@ -104,7 +104,7 @@ class TestAuditFixesRegression(unittest.TestCase):
                 mock.patch("os.lstat", return_value=fake_st),
                 mock.patch("glassraid._io", return_value=b"x"),
             ):
-                with self.assertRaisesRegex(glassraid.GlassRAIDError, "unsafe entry name"):
+                with self.assertRaisesRegex(glassraid.GlassRAIDError, "unsupported file name"):
                     glassraid.pack_dir(tmp)
 
     def test_unframe_rows_duplicate_idx_cannot_skew_majority_vote(self) -> None:

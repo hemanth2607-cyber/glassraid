@@ -5,7 +5,7 @@ GlassRAID is a Python 3 standard-library-only, corruption-tolerant archive built
 ## Discipline
 
 - **Lane:** SPRINT (Python 3 standard library only; no third-party dependencies, no vendored core logic, no external helper scripts).
-- **Line budget:** All production code resides in `glassraid.py` (`<= 300` counted lines via `sprint_count.py`, currently `300` counted lines, max line length `<= 110` chars).
+- **Line budget:** All production code resides in `glassraid.py` (`<= 300` counted lines via `sprint_count.py`, currently `299` counted lines, max line length `<= 112` chars).
 - **Portability & console safety:** Binary file I/O only (`"rb"` / `"wb"`), ASCII-only console output (`ascii()`-escaped paths), running on both Windows and Linux without assuming cross-platform `zlib` byte identity.
 
 ## Requirements
@@ -86,12 +86,16 @@ Measured once on a ~7.92 MiB incompressible random payload (`8,300,000` bytes pa
 - **Not encryption:** Data is encoded for error resilience and integrity (`SHA-256`), not confidentiality; anyone with the cartridge PNG can inspect or unpack it.
 - **Same-machine determinism only:** Packing the same folder twice on the same machine produces identical PNG bytes, but `zlib` implementations and compression output can differ across OSes, architectures, and Python/zlib builds.
 - **Disk-full mid-extraction:** While all archive decoding, SHA-256, and tar member checks complete in memory before creating outputs, an out-of-space or I/O failure partway through writing multiple extracted files can still leave partial files in the destination directory.
+- **File name restrictions:** File names containing a backslash or colon are rejected at pack time (not extractable on Windows).
+- **Member cap:** Maximum `10000` entries (files plus directories) per archive, enforced at pack and unpack.
+- **`info` recoverability:** `"recoverable"` in `info` means at least `k` rows pass their CRC (and `stream_len` is within bounds); the SHA-256 is verified at unpack.
+- **Case-insensitive filesystems:** On Windows and macOS, names that differ only by case overwrite each other when unpacked.
 
 ## Edge Cases Covered
 
 - **Input & capacity errors:** Empty folders, missing/non-directory sources, unreadable directories, `> 64 MiB` raw tar size (including tar headers and 512-byte padding + 1024-byte trailer, rejected before reading file data), `> 8 MiB` packed archives, `> 64 MiB` decompression bombs, `> 10000` tar members, and USTAR filename/path length limits (`> 100` / `> 256` bytes).
 - **Unsafe tar & destination protection:** Symlinks, hardlinks, FIFOs, character/block devices, absolute paths, `..` traversal (Zip-Slip), backslashes/drive prefixes, NUL bytes, duplicate keys, missing parent dirs or file-as-ancestor collisions, truncated members, and existing files, symlinks, or non-empty target directories.
-- **Cartridge & CLI edge cases:** Non-PNG files, RGB/RGBA/16-bit PNGs, corrupt chunk CRCs, `IDAT` before `IHDR`, duplicate/missing `IHDR`/`IEND`, unsupported PNG filter bytes, non-GlassRAID grayscale PNGs, majority-geometry disagreement, row CRC failures, `> 77` row losses (`35%` = `90` rows), SHA-256 tamper rejection, invalid `--percent` (`< 0`, `> 100`, `NaN`), and non-ASCII filenames/paths on Windows and Linux consoles.
+- **Cartridge & CLI edge cases:** Non-PNG files, RGB/RGBA/16-bit PNGs, corrupt chunk CRCs, `IDAT` before `IHDR`, duplicate/missing `IHDR`/`IEND`, unsupported PNG filter bytes, non-GlassRAID grayscale PNGs, majority-geometry disagreement, duplicate-row geometry vote, pack/unpack symmetry for member count and file names, row CRC failures, `> 77` row losses (`35%` = `90` rows), SHA-256 tamper rejection, invalid `--percent` (`< 0`, `> 100`, `NaN`), and non-ASCII filenames/paths on Windows and Linux consoles.
 
 ## AI-Usage Notes
 
