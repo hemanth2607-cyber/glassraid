@@ -112,6 +112,91 @@ class TestPNGCodec(unittest.TestCase):
         self.assertEqual((dec_w, dec_h), (width, height))
         self.assertEqual(dec_rows, rows)
 
+    def test_png_adaptive_filters_0_through_4_and_invalid_filter_rejection(self) -> None:
+        def encode_scanline(ftype: int, row: bytes, prev: bytes) -> bytes:
+            out = bytearray(len(row))
+            for x, orig in enumerate(row):
+                a = row[x - 1] if x > 0 else 0
+                b = prev[x]
+                c = prev[x - 1] if x > 0 else 0
+                if ftype == 0:
+                    pred = 0
+                elif ftype == 1:
+                    pred = a
+                elif ftype == 2:
+                    pred = b
+                elif ftype == 3:
+                    pred = (a + b) // 2
+                elif ftype == 4:
+                    p = a + b - c
+                    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                    if pa <= pb and pa <= pc:
+                        pred = a
+                    elif pb <= pc:
+                        pred = b
+                    else:
+                        pred = c
+                else:
+                    raise ValueError(f"unexpected filter type {ftype}")
+                out[x] = (orig - pred) & 0xFF
+            return bytes([ftype]) + bytes(out)
+
+        rng = random.Random(4242)
+        width = 12
+        rows = [
+            bytes([0, 255, 128, 1, 250, 5, 10, 255, 0, 128, 127, 255]),
+            bytes([255, 0, 128, 200, 10, 255, 0, 128, 254, 1, 255, 0]),
+            bytes([0, 128, 255, 127, 255, 0, 128, 129, 1, 254, 0, 255]),
+            bytes([128, 0, 255, 100, 200, 150, 50, 255, 0, 128, 10, 240]),
+            bytes([200, 255, 128, 64, 192, 1, 254, 127, 129, 0, 255, 42]),
+            # Column-0 boundary with non-zero b (200) and a=c=0, plus Paeth c/b/a branches
+            bytes([0, 255, 200, 128, 5, 250, 128, 0, 255, 10, 200, 255]),
+            bytes([255, 0, 128, 255, 0, 128, 64, 192, 1, 254, 0, 128]),
+            *[rng.randbytes(width) for _ in range(5)],
+        ]
+        filters = [1, 2, 3, 4, 0, 4, 3, 0, 1, 2, 3, 4]
+        self.assertEqual(len(rows), len(filters))
+        self.assertEqual(set(filters), {0, 1, 2, 3, 4})
+        for ftype in range(5):
+            self.assertGreaterEqual(filters.count(ftype), 2)
+
+        raw_parts = []
+        prev = b"\x00" * width
+        for ftype, row in zip(filters, rows):
+            raw_parts.append(encode_scanline(ftype, row, prev))
+            prev = row
+
+        ihdr = _ihdr_payload(width, len(rows))
+        png = _build_png(
+            [
+                (b"IHDR", ihdr),
+                (b"IDAT", zlib.compress(b"".join(raw_parts))),
+                (b"IEND", b""),
+            ]
+        )
+
+        dec_w, dec_h, dec_rows = decode_png(png)
+        self.assertEqual((dec_w, dec_h), (width, len(rows)))
+        self.assertEqual(dec_rows, rows)
+
+        for bad_ftype in (5, 255):
+            with self.subTest(bad_filter=bad_ftype):
+                bad_raw = b"".join(
+                    [
+                        encode_scanline(0, rows[0], b"\x00" * width),
+                        bytes([bad_ftype]) + rows[1],
+                    ]
+                )
+                bad_png = _build_png(
+                    [
+                        (b"IHDR", _ihdr_payload(width, 2)),
+                        (b"IDAT", zlib.compress(bad_raw)),
+                        (b"IEND", b""),
+                    ]
+                )
+                with self.assertRaises(GlassRAIDError):
+                    decode_png(bad_png)
+
     def test_png_rejection_cases(self) -> None:
         valid_rows = [bytes(range(16)), bytes(range(16, 32))]
         valid_png = encode_png(valid_rows)

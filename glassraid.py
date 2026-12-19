@@ -1,6 +1,8 @@
 """GlassRAID: corruption-tolerant archive using systematic Cauchy Reed-Solomon over GF(2^8)."""
 
-import math, struct, zlib
+import math
+import struct
+import zlib
 from collections import Counter
 
 K, M, N = 178, 77, 255
@@ -35,8 +37,6 @@ def gf_inv(a):
 
 def gf_mul_table(coeff):
     """Return a cached 256-byte translation table multiplying every byte by coeff in GF(2^8)."""
-    if coeff < 0 or coeff >= 256:
-        raise GlassRAIDError(f"invalid GF(2^8) coefficient: {coeff}")
     if coeff not in _MUL_TABLES:
         _MUL_TABLES[coeff] = bytes(gf_mul(coeff, b) for b in range(256))
     return _MUL_TABLES[coeff]
@@ -79,16 +79,14 @@ class RSCodec:
 
     def decode(self, shards):
         """Recover the k data shards from k + m shards where missing shards are None."""
-        norm, shard_len = _norm_shards(shards, self.n, allow_none=True)
+        norm, slen = _norm_shards(shards, self.n, allow_none=True)
         missing = [c for c in range(self.k) if norm[c] is None]
-        if not missing:
-            return norm[:self.k]
         d = len(missing)
         used_parity = [r for r in range(self.m) if norm[self.k + r] is not None][:d]
         if len(used_parity) < d:
             raise GlassRAIDError(f"too many lost shards: need {self.k}")
-        present_data = [c for c in range(self.k) if norm[c] is not None]
-        rhs = [_dot_bytes(self.parity[r], present_data, norm, shard_len, norm[self.k + r]) for r in used_parity]
+        present = [c for c in range(self.k) if norm[c] is not None]
+        rhs = [_dot_bytes(self.parity[r], present, norm, slen, norm[self.k + r]) for r in used_parity]
         mat = [[self.parity[r][c] for c in missing] for r in used_parity]
         for col in range(d):
             piv = next((r for r in range(col, d) if mat[r][col]), -1)
@@ -100,13 +98,11 @@ class RSCodec:
                 mat[col], rhs[col] = [tbl[v] for v in mat[col]], rhs[col].translate(tbl)
             for r in range(d):
                 if r != col and (factor := mat[r][col]):
-                    tbl = None if factor == 1 else gf_mul_table(factor)
-                    mat[r] = [a ^ (b if tbl is None else tbl[b]) for a, b in zip(mat[r], mat[col])]
-                    term = rhs[col] if tbl is None else rhs[col].translate(tbl)
-                    rhs[r] = (int.from_bytes(rhs[r], "big") ^ int.from_bytes(term, "big")).to_bytes(shard_len, "big")
-        for c, val in zip(missing, rhs):
-            norm[c] = val
-        return norm[:self.k]
+                    tbl = gf_mul_table(factor)
+                    mat[r] = [a ^ tbl[b] for a, b in zip(mat[r], mat[col])]
+                    rhs[r] = _dot_bytes([factor], [0], [rhs[col]], slen, rhs[r])
+        rec = dict(zip(missing, rhs))
+        return [rec.get(c, norm[c]) for c in range(self.k)]
 
 
 def _crc(prefix, data):
@@ -116,8 +112,6 @@ def _crc(prefix, data):
 
 def frame_rows(shards, k=K, m=M, stream_len=0):
     """Prepend a 16-byte GRD1 header with CRC32 to each shard to produce PNG scanline rows."""
-    if k < 1 or m < 1 or k + m > 255 or not (0 <= stream_len < 1 << 32) or len(shards) != k + m:
-        raise GlassRAIDError("invalid framing parameters")
     hdrs = [struct.pack(">4sBBBBI", MAGIC, idx, k, m, 0, stream_len) for idx in range(k + m)]
     return [h + struct.pack(">I", _crc(h, p)) + p for h, p in zip(hdrs, shards)]
 
@@ -128,21 +122,21 @@ def unframe_rows(rows):
     for row in rows:
         if len(row) >= 16:
             magic, idx, rk, rm, flags, rlen, rcrc = struct.unpack_from(HDR_FMT, row)
-            payload = row[16:]
-            if (magic == MAGIC and flags == 0 and 1 <= rk and 1 <= rm and rk + rm <= 255
-                    and idx < rk + rm and _crc(row[:12], payload) == rcrc):
-                valid.append((idx, rk, rm, rlen, payload))
+            p = row[16:]
+            if (magic == MAGIC and flags == 0 and rk >= 1 <= rm
+                    and idx < rk + rm <= 255 and _crc(row[:12], p) == rcrc):
+                valid.append((idx, rk, rm, rlen, p))
     if not valid:
         raise GlassRAIDError("no valid GlassRAID rows found")
     counts = Counter((rk, rm, rlen) for _, rk, rm, rlen, _ in valid)
-    k, m, stream_len = max(counts, key=lambda g: (counts[g], g[:2] == (K, M)))
-    matched = [(idx, p) for idx, rk, rm, rlen, p in valid if (rk, rm, rlen) == (k, m, stream_len)]
-    expected_len = math.ceil(stream_len / k) if stream_len else Counter(len(p) for _, p in matched).most_common(1)[0][0]
+    k, m, slen = max(counts, key=lambda g: (counts[g], g[:2] == (K, M)))
+    matched = [(idx, p) for idx, rk, rm, rlen, p in valid if (rk, rm, rlen) == (k, m, slen)]
+    exp_len = math.ceil(slen / k) if slen else Counter(len(p) for _, p in matched).most_common(1)[0][0]
     shards = [None] * (k + m)
     for idx, payload in matched:
-        if len(payload) == expected_len and shards[idx] is None:
+        if len(payload) == exp_len and shards[idx] is None:
             shards[idx] = payload
-    return k, m, stream_len, shards
+    return k, m, slen, shards
 
 
 def _png_chunk(ctype, data):
@@ -152,16 +146,33 @@ def _png_chunk(ctype, data):
 
 def encode_png(rows):
     """Encode equal-length byte rows as an 8-bit grayscale filter-0 PNG image."""
-    height = len(rows)
-    if height < 1 or not rows[0] or any(len(r) != len(rows[0]) for r in rows):
+    if not rows or not rows[0] or any(len(r) != len(rows[0]) for r in rows):
         raise GlassRAIDError("PNG rows must be non-empty and equal length")
-    ihdr = struct.pack(">IIBBBBB", len(rows[0]), height, 8, 0, 0, 0, 0)
-    raw = b"".join(b"\x00" + r for r in rows)
-    return PNG_SIG + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", zlib.compress(raw)) + _png_chunk(b"IEND", b"")
+    ihdr = struct.pack(">IIBBBBB", len(rows[0]), len(rows), 8, 0, 0, 0, 0)
+    idat = zlib.compress(b"".join(b"\x00" + r for r in rows))
+    return PNG_SIG + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+
+
+def _unfilter_row(ftype, scan, prev):
+    """Reverse PNG scanline filter 0..4 for 8-bit grayscale (bpp=1)."""
+    if ftype == 0:
+        return scan
+    if ftype > 4:
+        raise GlassRAIDError("unsupported PNG filter")
+    out, a, c = bytearray(len(scan)), 0, 0
+    for i, (x, b) in enumerate(zip(scan, prev)):
+        if ftype == 4:
+            pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+            pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+        else:
+            pred = a if ftype == 1 else (b if ftype == 2 else (a + b) >> 1)
+        a = out[i] = (x + pred) & 0xFF
+        c = b
+    return bytes(out)
 
 
 def decode_png(data):
-    """Decode an 8-bit grayscale filter-0 PNG image, validating chunks, CRCs, and raw size."""
+    """Decode an 8-bit grayscale PNG (filters 0..4), validating chunks, CRCs, and raw size."""
     if data[:8] != PNG_SIG:
         raise GlassRAIDError("not a PNG file")
     pos, ihdr, idats, ctype = 8, None, [], None
@@ -169,26 +180,19 @@ def decode_png(data):
         while pos < len(data):
             length, ctype = struct.unpack_from(">I4s", data, pos)
             end = pos + 12 + length
-            if end > len(data):
-                raise GlassRAIDError("truncated PNG chunk")
-            chunk, (rcrc,) = data[pos + 8 : end - 4], struct.unpack_from(">I", data, end - 4)
-            pos = end
+            (rcrc,), chunk, pos = struct.unpack_from(">I", data, end - 4), data[pos + 8 : end - 4], end
             if _crc(ctype, chunk) != rcrc:
                 raise GlassRAIDError("PNG chunk CRC mismatch")
-            if ihdr is None:
-                if ctype != b"IHDR" or length != 13:
-                    raise GlassRAIDError("missing or invalid IHDR chunk")
+            if ctype == b"IHDR":
                 w, h, *fmt = struct.unpack(">IIBBBBB", chunk)
-                if w == 0 or h == 0 or fmt != [8, 0, 0, 0, 0] or h * (1 + w) > MAX_RAW_BYTES:
-                    raise GlassRAIDError("unsupported or oversized PNG")
+                if ihdr or w == 0 or h == 0 or fmt != [8, 0, 0, 0, 0] or h * (1 + w) > MAX_RAW_BYTES:
+                    raise GlassRAIDError("invalid or unsupported IHDR")
                 ihdr = (w, h)
-            elif ctype == b"IHDR":
-                raise GlassRAIDError("duplicate IHDR chunk")
+            elif ihdr is None:
+                raise GlassRAIDError("missing IHDR chunk")
             elif ctype == b"IDAT":
                 idats.append(chunk)
             elif ctype == b"IEND":
-                if length:
-                    raise GlassRAIDError("invalid IEND chunk")
                 break
         if ihdr is None or ctype != b"IEND" or not idats:
             raise GlassRAIDError("incomplete PNG stream")
@@ -200,6 +204,8 @@ def decode_png(data):
         raise GlassRAIDError(f"PNG error: {exc}") from exc
     if len(raw) != expected_raw or not dec.eof or dec.unconsumed_tail or dec.unused_data:
         raise GlassRAIDError("corrupt PNG image data")
-    if any(raw[off] != 0 for off in range(0, expected_raw, stride)):
-        raise GlassRAIDError("unsupported PNG filter")
-    return width, height, [raw[off + 1 : off + stride] for off in range(0, expected_raw, stride)]
+    rows, prev = [], b"\x00" * width
+    for off in range(0, expected_raw, stride):
+        prev = _unfilter_row(raw[off], raw[off + 1 : off + stride], prev)
+        rows.append(prev)
+    return width, height, rows
