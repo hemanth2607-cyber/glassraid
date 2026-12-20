@@ -45,11 +45,9 @@ class TestPackUnpackSymmetry(unittest.TestCase):
             os.makedirs(src_bad)
             names = [f"f{i:05d}" for i in range(glassraid.MAX_MEMBERS + 1)]
             fake_st = os.stat_result((0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
-            with (
-                mock.patch("os.walk", return_value=[(src_bad, [], names)]),
-                mock.patch("os.lstat", return_value=fake_st),
-                mock.patch("glassraid._io", return_value=b""),
-            ):
+            with mock.patch("os.walk", return_value=[(src_bad, [], names)]), \
+                    mock.patch("os.lstat", return_value=fake_st), \
+                    mock.patch("glassraid._io", return_value=b""):
                 with self.assertRaisesRegex(glassraid.GlassRAIDError, "too many entries"):
                     glassraid.pack_dir(src_bad)
 
@@ -77,13 +75,11 @@ class TestPackUnpackSymmetry(unittest.TestCase):
                     )
                     rel = fname if sub is None else f"{sub}/{fname}"
                     # Simulate POSIX relpath so Windows ntpath doesn't treat '\\' as sep or 'a:' as drive.
-                    with (
-                        mock.patch("os.walk", return_value=walk_rows),
-                        mock.patch("os.lstat", side_effect=_fake_lstat),
-                        mock.patch("os.path.relpath", return_value=rel),
-                        mock.patch("os.sep", "/"),
-                        mock.patch("glassraid._io", return_value=b"x"),
-                    ):
+                    with mock.patch("os.walk", return_value=walk_rows), \
+                            mock.patch("os.lstat", side_effect=_fake_lstat), \
+                            mock.patch("os.path.relpath", return_value=rel), \
+                            mock.patch("os.sep", "/"), \
+                            mock.patch("glassraid._io", return_value=b"x"):
                         with self.assertRaisesRegex(
                             glassraid.GlassRAIDError, "unsupported file name"
                         ):
@@ -149,6 +145,66 @@ class TestPackUnpackSymmetry(unittest.TestCase):
             bogus_row = hdr + struct.pack(">I", glassraid._crc(hdr, payload)) + payload
             polluted = glassraid.encode_png(rows + [bogus_row] * 300)
             self.assertEqual(glassraid.open_cartridge(polluted), orig_packed)
+
+    def test_6_pack_and_unpack_symmetrically_reject_windows_reserved_and_trailing(self) -> None:
+        bad_rels = [
+            "CON",
+            "PRN",
+            "AUX",
+            "NUL",
+            "COM1",
+            "LPT1",
+            "COM9",
+            "LPT9",
+            "con.txt",
+            "sub/aux.dat",
+            "sub/NUL/file.txt",
+            "bad.",
+            "bad ",
+            "sub/dir./file.txt",
+            "sub/file ",
+        ]
+        fake_st_file = os.stat_result((0o100644, 0, 0, 1, 0, 0, 1, 0, 0, 0))
+        fake_st_dir = os.stat_result((0o040755, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx, rel in enumerate(bad_rels):
+                parts = rel.split("/")
+                if len(parts) == 1:
+                    walk_rows = [(tmp, [], [parts[0]])]
+                elif len(parts) == 2:
+                    walk_rows = [
+                        (tmp, [parts[0]], []),
+                        (os.path.join(tmp, parts[0]), [], [parts[1]]),
+                    ]
+                else:
+                    walk_rows = [
+                        (tmp, [parts[0]], []),
+                        (os.path.join(tmp, parts[0]), [parts[1]], []),
+                        (os.path.join(tmp, parts[0], parts[1]), [], [parts[2]]),
+                    ]
+                dir_paths = {os.path.join(tmp, *parts[:i]) for i in range(1, len(parts))}
+
+                def _fake_lstat(path: str, dset: set[str] = dir_paths) -> os.stat_result:
+                    return fake_st_dir if path in dset else fake_st_file
+
+                with self.subTest(side="pack", rel=rel):
+                    with mock.patch("os.walk", return_value=walk_rows), \
+                            mock.patch("os.lstat", side_effect=_fake_lstat), \
+                            mock.patch("os.path.relpath", return_value=rel), \
+                            mock.patch("os.sep", "/"), \
+                            mock.patch("glassraid._io", return_value=b"x"):
+                        with self.assertRaisesRegex(
+                            glassraid.GlassRAIDError, "unsupported file name"
+                        ):
+                            glassraid.pack_dir(tmp)
+
+                with self.subTest(side="unpack", rel=rel):
+                    packed = _make_ustar_bytes([rel])
+                    out = os.path.join(tmp, f"out_win_{idx}")
+                    with self.assertRaises(glassraid.GlassRAIDError):
+                        glassraid.unpack_bytes(packed, out)
+                    self.assertFalse(os.path.lexists(out))
 
 
 if __name__ == "__main__":

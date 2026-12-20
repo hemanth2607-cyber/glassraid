@@ -258,8 +258,62 @@ class TestCLIEndToEnd(unittest.TestCase):
         proc = _run_cli("demo", cwd=REPO_ROOT)
         after = set(os.listdir(REPO_ROOT))
         stdout_text = self._assert_success(proc)
+        for label in ("scattered 20%", "contiguous 20%", "truncated 25%", "20 byte flips", "1-byte delete", "flip+crop 50"):
+            self.assertIn(label, stdout_text)
         self.assertIn("sha256=", stdout_text.lower())
         self.assertEqual(after, before, f"demo left files in repo root: {after - before}")
+
+    def test_info_emits_health_map_png_and_geometry_transforms_recover(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            _build_sample_tree(src)
+            cart_png = os.path.join(tmp, "cart.png")
+            dmg_png = os.path.join(tmp, "dmg.png")
+            map_png = os.path.join(tmp, "health.png")
+            self._assert_success(_run_cli("pack", src, cart_png))
+            self._assert_success(_run_cli("damage", cart_png, dmg_png, "--percent", "20", "--contiguous", "--seed", "42"))
+            self._assert_success(_run_cli("info", dmg_png, map_png))
+            with open(map_png, "rb") as fh:
+                mw, mh, mrows = glassraid.decode_png(fh.read())
+            self.assertEqual((mw, mh), (64, 255))
+            self.assertEqual({r[0] for r in mrows}, {0, 160, 255})
+            self.assertEqual(sum(r[0] == 0 for r in mrows), 51)
+
+            with open(cart_png, "rb") as fh:
+                cart_bytes = fh.read()
+            orig = glassraid.open_cartridge(cart_bytes)
+            _, _, rows = glassraid.decode_png(cart_bytes)
+            shuffled = rows[:]
+            random.Random(99).shuffle(shuffled)
+            for transformed in (rows[::-1], rows[50:], rows[:-77], rows[::-1][30:-40], shuffled):
+                self.assertEqual(glassraid.open_cartridge(glassraid.encode_png(transformed)), orig)
+
+    def test_info_health_map_refuses_to_overwrite_existing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            _build_sample_tree(src)
+            cart_png = os.path.join(tmp, "c.png")
+            other_png = os.path.join(tmp, "existing.png")
+            new_map = os.path.join(tmp, "new_map.png")
+            self._assert_success(_run_cli("pack", src, cart_png))
+            self._assert_success(_run_cli("pack", src, other_png))
+            with open(cart_png, "rb") as fh:
+                cart_bytes = fh.read()
+            with open(other_png, "rb") as fh:
+                other_bytes = fh.read()
+
+            self._assert_failure(_run_cli("info", cart_png, cart_png))
+            with open(cart_png, "rb") as fh:
+                self.assertEqual(fh.read(), cart_bytes)
+
+            self._assert_failure(_run_cli("info", cart_png, other_png))
+            with open(other_png, "rb") as fh:
+                self.assertEqual(fh.read(), other_bytes)
+
+            self._assert_success(_run_cli("info", cart_png, new_map))
+            with open(new_map, "rb") as fh:
+                mw, mh, _ = glassraid.decode_png(fh.read())
+            self.assertEqual((mw, mh), (64, 255))
 
     def test_ascii_only_console_output_with_non_ascii_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

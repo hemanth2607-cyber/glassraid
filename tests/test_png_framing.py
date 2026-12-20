@@ -1,14 +1,18 @@
 """Black-box acceptance tests for PNG codec and GRD1 row framing."""
 
+import io
 import math
 import os
 import random
 import struct
+import subprocess
 import sys
+import tempfile
 import unittest
 import zlib
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GLASSRAID_PY = os.path.join(REPO_ROOT, "glassraid.py")
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
@@ -16,9 +20,12 @@ import glassraid  # noqa: E402
 from glassraid import (  # noqa: E402
     GlassRAIDError,
     RSCodec,
+    build_cartridge,
     decode_png,
     encode_png,
     frame_rows,
+    open_cartridge,
+    pack_dir,
     unframe_rows,
 )
 
@@ -211,6 +218,8 @@ class TestPNGCodec(unittest.TestCase):
 
         bad_crc_idat = bytearray(valid_png)
         bad_crc_idat[-13] ^= 0x80
+        bad_crc_iend = bytearray(valid_png)
+        bad_crc_iend[-1] ^= 0x80
 
         bad_filter_raw = b"\x05" + valid_rows[0] + b"\x00" + valid_rows[1]
         corrupt_zlib = bytearray(valid_comp)
@@ -224,9 +233,8 @@ class TestPNGCodec(unittest.TestCase):
             ("bad_signature", b"NOTAPNG!" + valid_png[8:]),
             ("truncated_chunk_len", valid_png[:10]),
             ("truncated_chunk_body", valid_png[:20]),
-            ("truncated_chunk_crc", valid_png[:-2]),
+            ("truncated_ihdr_crc", valid_png[:32]),
             ("bad_ihdr_crc", bytes(bad_crc_ihdr)),
-            ("bad_idat_crc", bytes(bad_crc_idat)),
             (
                 "idat_before_ihdr",
                 _build_png(
@@ -251,10 +259,6 @@ class TestPNGCodec(unittest.TestCase):
             (
                 "missing_idat",
                 _build_png([(b"IHDR", ihdr), (b"IEND", b"")]),
-            ),
-            (
-                "missing_iend",
-                _build_png([(b"IHDR", ihdr), (b"IDAT", valid_comp)]),
             ),
             (
                 "rgba_color_type",
@@ -307,31 +311,11 @@ class TestPNGCodec(unittest.TestCase):
                 ),
             ),
             (
-                "corrupted_zlib",
+                "malformed_deflate_zero_recoverable_bytes",
                 _build_png(
                     [
                         (b"IHDR", ihdr),
-                        (b"IDAT", bytes(corrupt_zlib)),
-                        (b"IEND", b""),
-                    ]
-                ),
-            ),
-            (
-                "truncated_zlib_stream",
-                _build_png(
-                    [
-                        (b"IHDR", ihdr),
-                        (b"IDAT", valid_comp[:-4]),
-                        (b"IEND", b""),
-                    ]
-                ),
-            ),
-            (
-                "trailing_unused_data",
-                _build_png(
-                    [
-                        (b"IHDR", ihdr),
-                        (b"IDAT", valid_comp + b"\x00"),
+                        (b"IDAT", b"\x78\x9c\x06\x00\x00"),
                         (b"IEND", b""),
                     ]
                 ),
@@ -372,6 +356,55 @@ class TestPNGCodec(unittest.TestCase):
             with self.subTest(case=label):
                 with self.assertRaises(GlassRAIDError):
                     decode_png(payload)
+
+        # R1 resilient-decoding checks: IDAT/IEND CRC mismatches, missing/truncated IEND,
+        # missing Adler-32, trailing unused data, and mid-block deflate flips decode without failing.
+        resilient_exact: list[tuple[str, bytes]] = [
+            ("bad_idat_crc", bytes(bad_crc_idat)),
+            ("bad_iend_crc", bytes(bad_crc_iend)),
+            ("truncated_chunk_crc", valid_png[:-2]),
+            (
+                "missing_iend",
+                _build_png([(b"IHDR", ihdr), (b"IDAT", valid_comp)]),
+            ),
+            (
+                "truncated_multi_idat_header",
+                _build_png([(b"IHDR", ihdr), (b"IDAT", valid_comp)]) + b"\x00\x00\x00\x04ID",
+            ),
+            (
+                "truncated_zlib_stream",
+                _build_png(
+                    [
+                        (b"IHDR", ihdr),
+                        (b"IDAT", valid_comp[:-4]),
+                        (b"IEND", b""),
+                    ]
+                ),
+            ),
+            (
+                "trailing_unused_data",
+                _build_png(
+                    [
+                        (b"IHDR", ihdr),
+                        (b"IDAT", valid_comp + b"\x00"),
+                        (b"IEND", b""),
+                    ]
+                ),
+            ),
+        ]
+        for label, payload in resilient_exact:
+            with self.subTest(resilient_case=label):
+                self.assertEqual(decode_png(payload), (16, 2, valid_rows))
+
+        with self.subTest(resilient_case="corrupted_zlib"):
+            corrupt_png = _build_png(
+                [(b"IHDR", ihdr), (b"IDAT", bytes(corrupt_zlib)), (b"IEND", b"")]
+            )
+            dec_w, dec_h, dec_rows = decode_png(corrupt_png)
+            self.assertEqual((dec_w, dec_h), (16, 2))
+            self.assertEqual(len(dec_rows), 2)
+            self.assertTrue(all(len(r) == 16 for r in dec_rows))
+            self.assertEqual(dec_rows[0], valid_rows[0])
 
 
 class TestRowFraming(unittest.TestCase):
@@ -587,6 +620,251 @@ class TestRSFramingPNGIntegration(unittest.TestCase):
         recovered_shards = codec.decode(rec_shards)
         self.assertEqual(recovered_shards, data_shards)
         self.assertEqual(b"".join(recovered_shards)[:stream_len], payload)
+
+
+class TestPNGBodyFaultInjection(unittest.TestCase):
+    """R1 fault-injection checks: PNG body/CRC byte flips recover or fail cleanly via RS/SHA."""
+
+    @staticmethod
+    def _find_idat_span(png_bytes: bytes) -> tuple[int, int]:
+        pos = 8
+        while pos + 12 <= len(png_bytes):
+            length = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+            ctype = png_bytes[pos + 4 : pos + 8]
+            body_start = pos + 8
+            body_end = body_start + length
+            if ctype == b"IDAT":
+                return body_start, body_end
+            pos = body_end + 4
+        raise AssertionError("IDAT chunk not found")
+
+    @staticmethod
+    def _flip_offsets(data: bytes, offsets: list[int], mask: int = 0x5A) -> bytes:
+        buf = bytearray(data)
+        for off in offsets:
+            buf[off] ^= mask
+        return bytes(buf)
+
+    def _build_fixture(self, tmp: str, kind: str) -> tuple[bytes, bytes, dict[str, bytes]]:
+        src = os.path.join(tmp, f"src_{kind}")
+        os.makedirs(src, exist_ok=True)
+        if kind == "incompressible":
+            files = {"random.bin": random.Random(101).randbytes(40000)}
+        elif kind == "compressible_mixed":
+            files = {
+                "notes.txt": b"GlassRAID fault-injection text line.\n" * 600,
+                "blob.bin": random.Random(202).randbytes(8000),
+            }
+        else:
+            raise ValueError(f"unknown fixture kind {kind}")
+        for name, content in files.items():
+            with open(os.path.join(src, name), "wb") as fh:
+                fh.write(content)
+        return build_cartridge(src), pack_dir(src), files
+
+    def _verify_cli_unpack(self, tmp: str, tag: str, png_bytes: bytes, files: dict[str, bytes]) -> None:
+        png_path = os.path.join(tmp, f"{tag}.png")
+        out_dir = os.path.join(tmp, f"out_{tag}")
+        with open(png_path, "wb") as fh:
+            fh.write(png_bytes)
+        proc = subprocess.run(
+            [sys.executable, GLASSRAID_PY, "unpack", png_path, out_dir],
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(b"Traceback", proc.stderr)
+        for name, expected in files.items():
+            with open(os.path.join(out_dir, name), "rb") as fh:
+                self.assertEqual(fh.read(), expected)
+
+    def test_random_idat_body_and_crc_flips_recover_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for kind in ("incompressible", "compressible_mixed"):
+                cart, packed, files = self._build_fixture(tmp, kind)
+                body_start, body_end = self._find_idat_span(cart)
+                # Cover both IDAT body and its 4-byte chunk CRC.
+                region = range(body_start, body_end + 4)
+
+                for flip_count, seeds in ((1, (11, 12)), (10, (21, 22)), (25, (31, 32))):
+                    for seed in seeds:
+                        with self.subTest(kind=kind, flips=flip_count, seed=seed):
+                            rng = random.Random(seed)
+                            offsets = rng.sample(region, flip_count)
+                            corrupted = self._flip_offsets(cart, offsets)
+                            self.assertEqual(open_cartridge(corrupted), packed)
+                            if seed in (11, 21, 31):
+                                self._verify_cli_unpack(
+                                    tmp, f"{kind}_{flip_count}_{seed}", corrupted, files
+                                )
+
+                # Extreme byte-flip burst: either recovers or fails cleanly on RS/SHA, never CRC/zlib.
+                with self.subTest(kind=kind, flips=120):
+                    offsets = random.Random(999).sample(region, 120)
+                    corrupted = self._flip_offsets(cart, offsets)
+                    try:
+                        self.assertEqual(open_cartridge(corrupted), packed)
+                    except GlassRAIDError as exc:
+                        msg = str(exc).lower()
+                        self.assertNotIn("chunk crc", msg)
+                        self.assertNotIn("zlib", msg)
+                        bad_png = os.path.join(tmp, f"{kind}_120.png")
+                        bad_out = os.path.join(tmp, f"{kind}_120_out")
+                        with open(bad_png, "wb") as fh:
+                            fh.write(corrupted)
+                        proc = subprocess.run(
+                            [sys.executable, GLASSRAID_PY, "unpack", bad_png, bad_out],
+                            capture_output=True,
+                            check=False,
+                        )
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertNotIn(b"Traceback", proc.stderr)
+                        self.assertFalse(os.path.lexists(bad_out))
+
+    def test_targeted_flips_filter_byte_bfinal_adler32_and_crc_recover(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cart, packed, files = self._build_fixture(tmp, "incompressible")
+            body_start, body_end = self._find_idat_span(cart)
+            # In an incompressible stored-block Z_FULL_FLUSH stream:
+            # body_start + 0..1: zlib header; +2: block0 header (BFINAL=0); +7: row0 filter byte (0x00)
+            # body_end - 6: Z_FINISH BFINAL=1 empty block; body_end - 4..body_end: Adler-32 trailer
+            self.assertEqual(cart[body_start + 2] & 0x06, 0x00)
+            self.assertEqual(cart[body_start + 7], 0x00)
+
+            cases = [
+                ("idat_crc", body_end + 2, 0x80),
+                ("iend_crc", len(cart) - 1, 0x80),
+                ("adler32_trailer", body_end - 2, 0xFF),
+                ("bfinal_z_finish", body_end - 6, 0x01),
+                ("bfinal_interior_block", body_start + 2, 0x01),
+                ("row_filter_byte", body_start + 7, 0x05),
+            ]
+            for label, offset, mask in cases:
+                with self.subTest(target=label):
+                    corrupted = self._flip_offsets(cart, [offset], mask=mask)
+                    self.assertEqual(open_cartridge(corrupted), packed)
+                    self._verify_cli_unpack(tmp, f"targeted_{label}", corrupted, files)
+
+    def test_truncation_length_corruption_and_indels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for kind in ("incompressible", "compressible_mixed"):
+                cart, packed, files = self._build_fixture(tmp, kind)
+                body_start, body_end = self._find_idat_span(cart)
+                len_pos = body_start - 8
+
+                for pct in (99, 80, 75, 70):
+                    with self.subTest(kind=kind, trunc_pct=pct):
+                        cut = cart[: len(cart) * pct // 100]
+                        self.assertEqual(open_cartridge(cut), packed)
+                        if pct == 70:
+                            self._verify_cli_unpack(tmp, f"{kind}_trunc70", cut, files)
+
+                with self.subTest(kind=kind, trunc_pct=60):
+                    cut60 = cart[: len(cart) * 60 // 100]
+                    with self.assertRaises(GlassRAIDError):
+                        open_cartridge(cut60)
+                    bad_png = os.path.join(tmp, f"{kind}_trunc60.png")
+                    bad_out = os.path.join(tmp, f"{kind}_trunc60_out")
+                    with open(bad_png, "wb") as fh:
+                        fh.write(cut60)
+                    proc = subprocess.run(
+                        [sys.executable, GLASSRAID_PY, "unpack", bad_png, bad_out],
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertNotIn(b"Traceback", proc.stderr)
+                    self.assertFalse(os.path.lexists(bad_out))
+
+                # Inflated AND shrunk IDAT length bytes recover all rows (including length=0).
+                for b_idx, mask in ((0, 0x80), (1, 0x01), (3, 0x01)):
+                    with self.subTest(kind=kind, len_byte=b_idx, mask=mask):
+                        mut = bytearray(cart)
+                        mut[len_pos + b_idx] ^= mask
+                        self.assertEqual(open_cartridge(bytes(mut)), packed)
+                with self.subTest(kind=kind, len_zero=True):
+                    mut0 = bytearray(cart)
+                    struct.pack_into(">I", mut0, len_pos, 0)
+                    self.assertEqual(open_cartridge(bytes(mut0)), packed)
+
+                # Multi-IDAT with shrunk 1st chunk or corrupted 2nd chunk type, plus tEXt after IDAT.
+                ihdr = cart[16:29]
+                idat_bytes = cart[body_start:body_end]
+                mid_idat = len(idat_bytes) // 2
+                c1 = _png_chunk(b"IDAT", idat_bytes[:mid_idat])
+                c2 = _png_chunk(b"IDAT", idat_bytes[mid_idat:])
+                with self.subTest(kind=kind, multi_idat_shrunk=True):
+                    m_png = bytearray(_build_png([(b"IHDR", ihdr)]) + c1 + c2 + _png_chunk(b"IEND", b""))
+                    struct.pack_into(">I", m_png, 33, max(0, mid_idat - 2000))
+                    self.assertEqual(open_cartridge(bytes(m_png)), packed)
+                with self.subTest(kind=kind, multi_idat_bad_ctype=True):
+                    m_png2 = bytearray(_build_png([(b"IHDR", ihdr)]) + c1 + c2 + _png_chunk(b"IEND", b""))
+                    m_png2[33 + len(c1) + 6] = 0x00
+                    self.assertEqual(open_cartridge(bytes(m_png2)), packed)
+                with self.subTest(kind=kind, text_after_idat=True):
+                    t_png = _build_png([
+                        (b"IHDR", ihdr),
+                        (b"IDAT", idat_bytes),
+                        (b"tEXt", b"Comment\x00glassraid"),
+                        (b"IEND", b""),
+                    ])
+                    self.assertEqual(open_cartridge(t_png), packed)
+
+                # Single-byte deletions and insertions inside IDAT stay isolated to 1-2 rows.
+                offsets = sorted({
+                    body_start,
+                    body_start + (body_end - body_start) // 4,
+                    body_start + (body_end - body_start) // 2,
+                    body_start + 3 * (body_end - body_start) // 4,
+                    body_end - 5,
+                })
+                for off in offsets:
+                    with self.subTest(kind=kind, indel_offset=off - body_start):
+                        self.assertEqual(open_cartridge(cart[:off] + cart[off + 1 :]), packed)
+                        self.assertEqual(open_cartridge(cart[:off] + b"\x42" + cart[off:]), packed)
+                for span in (2, 5, 20):
+                    with self.subTest(kind=kind, multi_indel=span):
+                        mid = body_start + (body_end - body_start) // 2
+                        self.assertEqual(open_cartridge(cart[:mid] + cart[mid + span :]), packed)
+                        self.assertEqual(open_cartridge(cart[:mid] + b"X" * span + cart[mid:]), packed)
+
+            # Truncating a small PNG at every byte offset only succeeds or raises GlassRAIDError.
+            tiny_png = encode_png([bytes(range(16)), bytes(range(16, 32))])
+            for cut_len in range(len(tiny_png) + 1):
+                with self.subTest(tiny_cut=cut_len):
+                    try:
+                        w, h, rows = decode_png(tiny_png[:cut_len])
+                        self.assertEqual((w, h), (16, 2))
+                        self.assertEqual(len(rows), 2)
+                    except GlassRAIDError:
+                        pass
+
+    def test_zdec_adversarial_marker_runs_stay_linear(self) -> None:
+        import time
+
+        ihdr = _ihdr_payload(2047, 255)
+        cases = [
+            ("empty_stored_blocks", b"\x78\x9c" + (b"\x00\x00\x00\xff\xff" * 2000) + b"\xff"),
+            ("one_byte_stored_blocks", b"\x78\x9c" + (b"\x00\x01\x00\xfe\xffA\x00\x00\x00\xff\xff" * 2000) + b"\xff"),
+        ]
+        for label, payload in cases:
+            with self.subTest(case=label):
+                png = _build_png([(b"IHDR", ihdr), (b"IDAT", payload), (b"IEND", b"")])
+                t0 = time.perf_counter()
+                with self.assertRaises(GlassRAIDError):
+                    decode_png(png)
+                self.assertLess(time.perf_counter() - t0, 1.0)
+
+    def test_idat_chunk_type_single_bit_flips_recover(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cart, packed, _ = self._build_fixture(tmp, "incompressible")
+            pos = cart.index(b"IDAT")
+            for bi in range(4):
+                for bit in range(8):
+                    mutated = bytearray(cart)
+                    mutated[pos + bi] ^= 1 << bit
+                    with self.subTest(byte=bi, bit=bit):
+                        self.assertEqual(open_cartridge(bytes(mutated)), packed)
 
 
 if __name__ == "__main__":
