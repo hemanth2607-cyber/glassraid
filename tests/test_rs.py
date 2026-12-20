@@ -90,6 +90,15 @@ class TestGF256(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     gf_inv(bad)
 
+    def test_gf_mul_table_cache_hit_does_not_recompute(self) -> None:
+        from unittest import mock
+        import glassraid
+
+        first = glassraid.gf_mul_table(0x53)
+        with mock.patch.object(glassraid, "gf_mul", side_effect=AssertionError("recomputed cached table")):
+            second = glassraid.gf_mul_table(0x53)
+        self.assertIs(first, second)
+
 
 class TestRSCodec(unittest.TestCase):
     """Verify systematic Cauchy Reed-Solomon encoding, decoding, and bounds."""

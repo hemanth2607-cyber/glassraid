@@ -206,6 +206,53 @@ class TestPackUnpackSymmetry(unittest.TestCase):
                         glassraid.unpack_bytes(packed, out)
                     self.assertFalse(os.path.lexists(out))
 
+    def test_7_unsafe_rejects_windows_illegal_and_control_chars(self) -> None:
+        bad_rels = ["a*b", "a?b", 'a"b', "a<b", "a>b", "a|b", "a\x01b", "a\nb"]
+        fake_st_file = os.stat_result((0o100644, 0, 0, 1, 0, 0, 1, 0, 0, 0))
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx, rel in enumerate(bad_rels):
+                with self.subTest(side="pack", rel=rel):
+                    with mock.patch("os.walk", return_value=[(tmp, [], [rel])]), \
+                            mock.patch("os.lstat", return_value=fake_st_file), \
+                            mock.patch("os.path.relpath", return_value=rel), \
+                            mock.patch("os.sep", "/"), \
+                            mock.patch("glassraid._io", return_value=b"x"):
+                        with self.assertRaisesRegex(glassraid.GlassRAIDError, "unsupported file name"):
+                            glassraid.pack_dir(tmp)
+                with self.subTest(side="unpack", rel=rel):
+                    packed = _make_ustar_bytes([rel])
+                    out = os.path.join(tmp, f"out_ctrl_{idx}")
+                    with self.assertRaises(glassraid.GlassRAIDError):
+                        glassraid.unpack_bytes(packed, out)
+                    self.assertFalse(os.path.lexists(out))
+
+    def test_8_unpack_rejects_trailing_slash_symlink_outdir(self) -> None:
+        packed = _make_ustar_bytes(["ok.txt"])
+        with tempfile.TemporaryDirectory() as tmp:
+            real_empty = os.path.join(tmp, "empty_dir")
+            os.makedirs(real_empty)
+            sym = os.path.join(tmp, "sym")
+            try:
+                os.symlink(real_empty, sym, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlinks unavailable: {exc}")
+            with self.assertRaises(glassraid.GlassRAIDError):
+                glassraid.unpack_bytes(packed, sym + "/")
+            self.assertEqual(os.listdir(real_empty), [])
+
+    def test_9_unpack_rejects_trailing_slash_broken_symlink(self) -> None:
+        packed = _make_ustar_bytes(["ok.txt"])
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_target = os.path.join(tmp, "does_not_exist")
+            broken_sym = os.path.join(tmp, "broken_sym")
+            try:
+                os.symlink(missing_target, broken_sym, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlinks unavailable: {exc}")
+            with self.assertRaises(glassraid.GlassRAIDError):
+                glassraid.unpack_bytes(packed, broken_sym + "/")
+            self.assertFalse(os.path.lexists(missing_target))
+
 
 if __name__ == "__main__":
     unittest.main()

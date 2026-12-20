@@ -315,6 +315,50 @@ class TestCLIEndToEnd(unittest.TestCase):
                 mw, mh, _ = glassraid.decode_png(fh.read())
             self.assertEqual((mw, mh), (64, 255))
 
+    def test_overwrite_contract_for_pack_damage_repair_and_info(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            _build_sample_tree(src)
+            target = os.path.join(tmp, "target.png")
+            with open(target, "wb") as fh:
+                fh.write(b"old-sentinel")
+
+            self._assert_success(_run_cli("pack", src, target))
+            with open(target, "rb") as fh:
+                packed_bytes = fh.read()
+            self.assertNotEqual(packed_bytes, b"old-sentinel")
+            orig = glassraid.open_cartridge(packed_bytes)
+
+            self._assert_success(_run_cli("damage", target, target, "--percent", "20", "--seed", "42"))
+            with open(target, "rb") as fh:
+                dmg_bytes = fh.read()
+            self.assertEqual(glassraid.open_cartridge(dmg_bytes), orig)
+
+            self._assert_success(_run_cli("repair", target, target))
+            with open(target, "rb") as fh:
+                repaired_bytes = fh.read()
+            self.assertEqual(repaired_bytes, packed_bytes)
+
+            self._assert_failure(_run_cli("info", target, target))
+            with open(target, "rb") as fh:
+                self.assertEqual(fh.read(), repaired_bytes)
+
+    def test_cli_pack_3arg_and_unpack_default_stem_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            dest = os.path.join(tmp, "dest")
+            os.makedirs(dest)
+            _build_sample_tree(src)
+            self._assert_success(_run_cli("pack", src, "my_archive", dest))
+            cart_path = os.path.join(dest, "my_archive.png")
+            self.assertTrue(os.path.isfile(cart_path))
+
+            run_cwd = os.path.join(tmp, "cwd")
+            os.makedirs(run_cwd)
+            self._assert_success(_run_cli("unpack", cart_path, cwd=run_cwd))
+            extracted = os.path.join(run_cwd, "my_archive")
+            self.assertEqual(_snapshot_tree(extracted), _snapshot_tree(src))
+
     def test_ascii_only_console_output_with_non_ascii_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "src_日本語_café")

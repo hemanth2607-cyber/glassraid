@@ -91,12 +91,13 @@ class TestRepair(unittest.TestCase):
         self.assertEqual(_cli("damage", self.cart, target, "--percent", "30", "--seed", "4").returncode, 0)
         self.assertEqual(_bad_rows(self._read(target)), 77)
 
+        before = set(os.listdir(target_dir))
         proc = _cli("repair", target, target)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn(b"Traceback", proc.stderr)
         self.assertEqual(_bad_rows(self._read(target)), 0)
         self.assertEqual(self._read(target), self._read(self.cart))
-        self.assertEqual([n for n in os.listdir(target_dir) if n.startswith(".gr_")], [])
+        self.assertEqual(set(os.listdir(target_dir)), before)
 
     def test_repair_failure_preserves_existing_destination_and_cleans_temp_files(self):
         dst_dir = os.path.join(self.tmp.name, "dst_dir")
@@ -108,15 +109,17 @@ class TestRepair(unittest.TestCase):
 
         damaged35 = os.path.join(self.tmp.name, "damaged35.png")
         self.assertEqual(_cli("damage", self.cart, damaged35, "--percent", "35", "--seed", "3").returncode, 0)
+        before = set(os.listdir(dst_dir))
         proc = _cli("repair", damaged35, existing)
         self.assertNotEqual(proc.returncode, 0)
         self.assertNotIn(b"Traceback", proc.stderr)
         self.assertEqual(self._read(existing), sentinel)
-        self.assertEqual([n for n in os.listdir(dst_dir) if n.startswith(".gr_")], [])
+        self.assertEqual(set(os.listdir(dst_dir)), before)
 
         damaged20 = os.path.join(self.tmp.name, "damaged20.png")
         self.assertEqual(_cli("damage", self.cart, damaged20, "--percent", "20", "--seed", "5").returncode, 0)
         args = glassraid.build_parser().parse_args(["repair", damaged20, existing])
+        before = set(os.listdir(dst_dir))
         with mock.patch("os.replace", side_effect=OSError("simulated disk full")):
             with self.assertRaises(glassraid.GlassRAIDError):
                 if hasattr(args, "func"):
@@ -126,7 +129,7 @@ class TestRepair(unittest.TestCase):
                 else:
                     glassraid.cmd_repair(damaged20, existing)
         self.assertEqual(self._read(existing), sentinel)
-        self.assertEqual([n for n in os.listdir(dst_dir) if n.startswith(".gr_")], [])
+        self.assertEqual(set(os.listdir(dst_dir)), before)
 
     def test_atomic_write_permissions_and_readonly_cleanup(self):
         dst_dir = os.path.join(self.tmp.name, "perm_dir")
@@ -141,16 +144,17 @@ class TestRepair(unittest.TestCase):
             with open(ro_target, "wb") as fh:
                 fh.write(b"KEEP")
             os.chmod(ro_target, stat.S_IREAD)
+            before = set(os.listdir(dst_dir))
             try:
                 proc = _cli("repair", damaged, ro_target)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertNotIn(b"Traceback", proc.stderr)
                 self.assertEqual(self._read(ro_target), b"KEEP")
-                self.assertEqual([n for n in os.listdir(dst_dir) if n.startswith(".gr_")], [])
+                self.assertEqual(set(os.listdir(dst_dir)), before)
             finally:
                 os.chmod(ro_target, stat.S_IREAD | stat.S_IWRITE)
         else:
-            # POSIX: new files follow umask (0644 under 0022, 0600 under 0077).
+            # POSIX: new files explicitly receive 0644 (regardless of umask), never mutating os.umask.
             umask_script = (
                 "import os, subprocess, sys\n"
                 "os.umask(0o022)\n"
@@ -162,7 +166,7 @@ class TestRepair(unittest.TestCase):
             p_077 = os.path.join(dst_dir, "u077.png")
             subprocess.check_call([sys.executable, "-c", umask_script, GLASSRAID_PY, self.src, p_022, p_077])
             self.assertEqual(stat.S_IMODE(os.stat(p_022).st_mode), 0o644)
-            self.assertEqual(stat.S_IMODE(os.stat(p_077).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(p_077).st_mode), 0o644)
 
             for mode in (0o644, 0o640, 0o600):
                 with self.subTest(preserve_mode=oct(mode)):

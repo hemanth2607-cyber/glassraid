@@ -866,6 +866,57 @@ class TestPNGBodyFaultInjection(unittest.TestCase):
                     with self.subTest(byte=bi, bit=bit):
                         self.assertEqual(open_cartridge(bytes(mutated)), packed)
 
+    def test_tiny_corrupt_png_with_grd1_bytes_raises_glassraid_error(self) -> None:
+        ihdr = _ihdr_payload(8, 8)
+        corrupt_idat = b"\x78\x9cBAD" + b"GRD1" * 10
+        png = _build_png([(b"IHDR", ihdr), (b"IDAT", corrupt_idat), (b"IEND", b"")])
+        with self.assertRaises(GlassRAIDError):
+            decode_png(png)
+
+    def test_idat_four_byte_type_wipe_upper_and_lower_recover(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cart, packed, _ = self._build_fixture(tmp, "incompressible")
+            pos = cart.index(b"IDAT")
+            for replacement in (b"XXXX", b"xxxx", b"PLTE"):
+                mutated = bytearray(cart)
+                mutated[pos : pos + 4] = replacement
+                with self.subTest(replacement=replacement):
+                    self.assertEqual(open_cartridge(bytes(mutated)), packed)
+
+    def test_unknown_critical_chunks_rejected_while_ancillary_skipped(self) -> None:
+        rows = [bytes(range(16)), bytes(range(16, 32))]
+        ihdr = _ihdr_payload(16, 2)
+        idat = zlib.compress(b"".join(b"\x00" + r for r in rows))
+        for ctype, payload in ((b"PLTE", b"\x00\x00\x00"), (b"FOOB", b"data")):
+            with self.subTest(critical=ctype):
+                bad_png = _build_png([(b"IHDR", ihdr), (ctype, payload), (b"IDAT", idat), (b"IEND", b"")])
+                with self.assertRaises(GlassRAIDError):
+                    decode_png(bad_png)
+        for ctype, payload in ((b"tEXt", b"k\x00v"), (b"pHYs", b"\x00\x00\x0b\x13\x00\x00\x0b\x13\x01")):
+            with self.subTest(ancillary=ctype):
+                ok_png = _build_png([(b"IHDR", ihdr), (ctype, payload), (b"IDAT", idat), (b"IEND", b"")])
+                self.assertEqual(decode_png(ok_png), (16, 2, rows))
+
+    def test_carver_grd1_marker_flood_stays_linear(self) -> None:
+        import time
+
+        ihdr = _ihdr_payload(50000, 10)
+        flood = b"\x78\x9c" + b"GRD1\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00" * 40000
+        png = _build_png([(b"IHDR", ihdr), (b"IDAT", flood), (b"IEND", b"")])
+        t0 = time.perf_counter()
+        with self.assertRaises(GlassRAIDError):
+            decode_png(png)
+        self.assertLess(time.perf_counter() - t0, 1.0)
+
+    def test_zdec_forgive_rejects_oversized_raw_deflate(self) -> None:
+        # Build a raw-deflate stream (> limit) wrapped with a corrupted 2-byte zlib header so the
+        # primary zlib decompressor raises zlib.error and hits the forgive raw-deflate fallback.
+        co = zlib.compressobj(wbits=-15)
+        raw_stream = co.compress(b"A" * 200) + co.flush()
+        corrupt_zlib = b"\x00\x00" + raw_stream
+        with self.assertRaises(GlassRAIDError):
+            glassraid._zdec(corrupt_zlib, limit=100, forgive=True)
+
 
 if __name__ == "__main__":
     unittest.main()

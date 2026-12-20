@@ -3,7 +3,7 @@
 import argparse, collections, hashlib, io, math, os, random, stat, struct, sys, tarfile, tempfile, zlib
 
 K, M, N, MAGIC, HDR_FMT, PNG_SIG = 178, 77, 255, b"GRD1", ">4sBBBBII", b"\x89PNG\r\n\x1a\n"
-MAX_RAW_BYTES, MAX_PACKED_BYTES, MAX_MEMBERS, _MUL_TABLES = 64 * 1024 * 1024, 8 * 1024 * 1024, 10000, {}
+MAX_RAW_BYTES, MAX_PACKED_BYTES, MAX_MEMBERS, _MT = 64 * 1024 * 1024, 8 * 1024 * 1024, 10000, {}
 _WIN_RES = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{i}" for p in ("COM", "LPT") for i in range(1, 10)}
 
 
@@ -32,7 +32,7 @@ def gf_inv(a):
     return EXP[255 - LOG[a]]
 
 
-def gf_mul_table(coeff): return _MUL_TABLES.setdefault(coeff, bytes(gf_mul(coeff, b) for b in range(256)))
+def gf_mul_table(coeff): return _MT.get(coeff) or _MT.setdefault(coeff, bytes(gf_mul(coeff, b) for b in range(256)))
 
 
 def _norm_shards(shards, expected, allow_none=False):
@@ -137,7 +137,7 @@ def _unfilter_row(ftype, scan, prev):
 def decode_png(data):
     """Decode an 8-bit grayscale PNG (filters 0..4), carving intact GRD1 rows on container damage."""
     _chk(data[:8] == PNG_SIG, "not a PNG file")
-    pos, w, h, idats = 8, 0, 0, []
+    pos, w, h, idats, bad_c = 8, 0, 0, [], False
     while pos + 12 <= len(data):
         length, ctype = struct.unpack_from(">I4s", data, pos)
         end = min(pos + 12 + length, len(data))
@@ -149,22 +149,24 @@ def decode_png(data):
             w, h = nw, nh
         elif w and ctype == b"IDAT": idats.append(chunk)
         elif ctype == b"IEND": break
+        elif w and not (ctype[0] & 0x20): bad_c = True
     _chk(w > 0, "incomplete PNG stream")
     stride, blob = 1 + w, b"".join(idats)
     try:
-        _chk(idats, "incomplete PNG stream")
+        _chk(idats and not bad_c, "unsupported PNG chunk")
         raw, clean = _zdec(blob, h * stride, exact=True), True
     except GlassRAIDError as exc:
-        carved, cpos = [], data.find(MAGIC, 8)
-        while 0 <= cpos <= len(data) - w:
+        carved, cpos, left = [], data.find(MAGIC, 8), max(512, 4 * len(data) // max(w, 16))
+        while w >= 16 and left and 0 <= cpos <= len(data) - w:
             row = data[cpos : cpos + w]
             _, idx, rk, rm, flags, _, rcrc = struct.unpack_from(HDR_FMT, row)
+            left -= 1
             hit = not flags and rk and rm and idx < rk + rm <= 255 and _crc(row[:12], row[16:]) == rcrc
-            if hit:
-                carved.append(row)
+            if hit: carved.append(row)
             cpos = data.find(MAGIC, cpos + (w if hit else 1))
+        # Carve GRD1 rows before rejecting unknown critical chunks so 4-byte IDAT wipes recover.
         if carved: return w, h, carved
-        if not idats or "size" in str(exc): raise
+        if not idats or bad_c or "size" in str(exc): raise
         raw, clean = _zdec(blob, h * stride, forgive=True), False
     rows, prev = [], b"\x00" * w
     for off in range(0, h * stride, stride):
@@ -187,9 +189,9 @@ def _zdec(data, limit, exact=False, forgive=False):
             _chk(len(raw) == limit if exact else len(raw) <= limit, "bad compressed size")
             return raw
         _chk(forgive and len(raw) <= limit, "bad compressed data")
-    try: out = zlib.decompressobj(-15).decompress(data[2:], limit)
+    try: out = zlib.decompressobj(-15).decompress(data[2:], limit + 1)
     except zlib.error: out = raw[:limit]
-    _chk(out, "bad compressed data")
+    _chk(out and len(out) <= limit, "bad compressed data")
     return out.ljust(limit, b"\x00")
 
 
@@ -213,8 +215,8 @@ def _io(path, data=None, atomic=False, limit=None):
 
 
 def _unsafe(parts):
-    """True if path components could escape, collide, or hit Windows reserved/trailing-char rules."""
-    return any(p in ("", ".", "..") or p.endswith((".", " ")) or any(c in p for c in "\x00\\:")
+    """True if path components could escape, collide, or hit Windows reserved/illegal-char rules."""
+    return any(p in ("", ".", "..") or p.endswith((".", " ")) or any(c in '\\/:*?"<>|' or ord(c) < 32 for c in p)
                or p.rstrip(". ").split(".", 1)[0].upper() in _WIN_RES for p in parts)
 
 
@@ -254,8 +256,8 @@ def unpack_bytes(packed, out_dir):
     """Validate and extract a zlib-compressed tar archive into an empty directory."""
     raw = _zdec(packed, MAX_RAW_BYTES)
     try:
-        _chk(out_dir and not (os.path.lexists(out_dir) and (os.path.islink(out_dir) or not os.path.isdir(out_dir)
-             or os.listdir(out_dir))), "output dir must be new or empty", out_dir)
+        _chk(out_dir and not (os.path.lexists(out_dir.rstrip("/\\") or out_dir) and (os.path.islink(
+             out_dir.rstrip("/\\") or out_dir) or not os.path.isdir(out_dir) or os.listdir(out_dir))), "bad out dir")
         base_abs, plan, seen, total = os.path.abspath(out_dir), [], {"": True}, 0
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
             for m in tf:
@@ -294,8 +296,8 @@ def build_cartridge(src_dir): return seal(pack_dir(src_dir))
 def open_cartridge(png_bytes):
     """Decode, RS-recover, and SHA-256-verify a GlassRAID PNG cartridge."""
     k, m, slen, shards = unframe_rows(decode_png(png_bytes)[2])
+    _chk(32 < slen <= MAX_PACKED_BYTES + 32, "bad stream length")
     decoded = RSCodec(k, m).decode(shards)
-    _chk(32 <= slen and len(decoded[0]) == math.ceil(slen / k) and slen - 32 <= MAX_PACKED_BYTES, "bad stream length")
     stream = b"".join(decoded)[:slen]
     _chk(hashlib.sha256(stream[32:]).digest() == stream[:32], "SHA-256 verification failed")
     return stream[32:]
@@ -304,9 +306,9 @@ def open_cartridge(png_bytes):
 def damage_png_bytes(png_bytes, percent, contiguous=False, seed=None):
     """Blank percent of rows (scattered or contiguous) in a GlassRAID PNG and re-encode."""
     _chk(not isinstance(percent, bool) and 0.0 <= percent <= 100.0, "percent must be 0..100")
-    w, h, rows = decode_png(png_bytes)
+    w, _, rows = decode_png(png_bytes)
     unframe_rows(rows)
-    cnt, rng = min(h, math.ceil(h * percent / 100.0)), random.Random(seed)
+    h, cnt, rng = len(rows), min(len(rows), math.ceil(len(rows) * percent / 100.0)), random.Random(seed)
     for idx in (lambda s: range(s, s + cnt))(rng.randint(0, h - cnt)) if contiguous else rng.sample(range(h), cnt):
         rows[idx] = b"\x00" * w
     return cnt, h, encode_png(rows)
@@ -332,7 +334,7 @@ def cmd_info(args):
     bar = "".join("#" if all(s is not None for s in shards[i : i + 3]) else "." for i in range(0, len(shards), 3))
     print(f"glassraid cartridge: {ascii(args.cartridge)} ({w}x{h} px, RS({k},{m}), stream_len={slen})\n"
           f"rows: {good}/{len(shards)} good, {len(shards) - good} bad\n"
-          f"plate:  [{bar}] recoverable: {'yes' if good >= k and 32 <= slen <= MAX_PACKED_BYTES + 32 else 'no'}")
+          f"plate:  [{bar}] recoverable: {'yes' if good >= k and 32 < slen <= MAX_PACKED_BYTES + 32 else 'no'}")
     if getattr(args, "map", None):
         _chk(not os.path.lexists(args.map), "health map output already exists", args.map)
         _io(args.map, encode_png([(b"\xff" if i < k else b"\xa0") * 64 if s is not None else b"\x00" * 64
@@ -344,11 +346,11 @@ def cmd_demo(args):
     with tempfile.TemporaryDirectory() as src:
         rng = random.Random(2026)
         _io(os.path.join(src, "a.bin"), rng.randbytes(102400))
-        orig, cart = pack_dir(src), seal(pack_dir(src))
+        orig = pack_dir(src)
+        cart = seal(orig)
         s, e = cart.index(b"IDAT") + 4, len(cart) - 16
         mid, fl = (s + e) // 2, bytearray(cart)
-        for p in rng.sample(range(s, e), 20):
-            fl[p] ^= 1
+        for p in rng.sample(range(s, e), 20): fl[p] ^= 1
         for label, dmg in (("scattered 20%", damage_png_bytes(cart, 20, seed=42)[2]),
                            ("truncated 25%", cart[:len(cart) * 3 // 4]), ("20 byte flips", bytes(fl)),
                            ("contiguous 20%", damage_png_bytes(cart, 20, True, 42)[2]),
@@ -395,5 +397,4 @@ def main(argv=None):
         return 1
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+if __name__ == "__main__": sys.exit(main())

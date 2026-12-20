@@ -199,6 +199,23 @@ class TestAuditFixesRegression(unittest.TestCase):
             self.assertIn("rows: 2/2 good, 0 bad", out.getvalue())
             self.assertIn("plate:  [#]", out.getvalue())
 
+    def test_forged_bad_slen_rejected_before_rs_decode_and_in_info(self) -> None:
+        for bad_slen in (32, glassraid.MAX_PACKED_BYTES + 33):
+            with self.subTest(slen=bad_slen):
+                shard_len = math.ceil(bad_slen / glassraid.K)
+                shards = [b"\x00" * shard_len for _ in range(glassraid.N)]
+                png = glassraid.encode_png(glassraid.frame_rows(shards, glassraid.K, glassraid.M, bad_slen))
+                with mock.patch.object(glassraid.RSCodec, "decode", side_effect=AssertionError("RS decode called")):
+                    with self.assertRaisesRegex(glassraid.GlassRAIDError, "bad stream length"):
+                        glassraid.open_cartridge(png)
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "forged.png")
+                    with open(path, "wb") as fh:
+                        fh.write(png)
+                    proc = _run_cli("info", path)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn(b"recoverable: no", proc.stdout)
+
 
 class TestGNUSparseCapRegression(unittest.TestCase):
     """Ensure GNU and PAX sparse tar members declaring >64 MiB are rejected without allocation."""
