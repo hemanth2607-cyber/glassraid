@@ -17,30 +17,30 @@
 
 ## Visual health & examples (`examples/`)
 
-Every GlassRAID cartridge is a self-describing 255-row (`N = 255`) 8-bit grayscale PNG: a 16-pixel `GRD1` header along the left edge, **178 data rows** (`0..177`), and **77 Cauchy Reed-Solomon parity rows** (`178..254`). Each scanline carries its own row index and `Z_FULL_FLUSH` zlib boundary, protected by an independent CRC32. `info <plate> <map.png>` emits a visual heat-strip PNG (`white` = good data, `gray` = good parity, `black` = damaged/erased), written only to a new path (it never overwrites an existing file).
+Every GlassRAID cartridge is a self-describing 255-row (`N = 255`) 8-bit grayscale PNG: a 16-pixel `GRD1` header along the left edge, **178 data rows** (`0..177`), and **77 Cauchy Reed-Solomon parity rows** (`178..254`). Each scanline carries its own row index and sits verbatim in its own `level=0` stored deflate block, protected by an independent CRC32. `info <plate> <map.png>` emits a visual heat-strip PNG (`white` = good data, `gray` = good parity, `black` = damaged/erased), written only to a new path (it never overwrites an existing file).
 
 <p align="center">
   <img src="examples/cartridge.png" alt="Intact GlassRAID optical plate" width="100%">
   <br>
-  <em>Intact plate — <code>631x255 px</code>, <code>163,775</code> bytes, <code>255/255</code> strata healthy (<code>stream_len=109470</code>)</em>
+  <em>Intact cartridge — <code>631x255 px</code>, <code>163,778</code> bytes, <code>255/255</code> rows healthy (<code>stream_len=109470</code>)</em>
 </p>
 
 <p align="center">
   <img src="examples/damaged_contiguous.png" alt="Damaged GlassRAID plate with 20% contiguous rows wiped" width="100%">
   <br>
-  <em>20% contiguous fracture (<code>--percent 20 --contiguous --seed 42</code>) — <code>631x255 px</code>, <code>131,747</code> bytes, <code>204/255</code> strata healthy, fully recoverable</em>
+  <em>20% contiguous wipe (<code>--percent 20 --contiguous --seed 42</code>) — <code>631x255 px</code>, <code>163,778</code> bytes, <code>204/255</code> rows healthy, fully recoverable</em>
 </p>
 
 <p align="center">
   <img src="examples/damaged_scattered.png" alt="Damaged GlassRAID plate with 20% scattered rows wiped" width="100%">
   <br>
-  <em>20% scattered wipe (<code>--percent 20 --seed 42</code>) — <code>631x255 px</code>, <code>131,747</code> bytes, <code>51</code> rows wiped, fully recoverable</em>
+  <em>20% scattered wipe (<code>--percent 20 --seed 42</code>) — <code>631x255 px</code>, <code>163,778</code> bytes, <code>51</code> rows wiped, fully recoverable</em>
 </p>
 
 <p align="center">
   <img src="examples/health_contiguous.png" alt="Row health heat-strip emitted by info" width="120">
   <br>
-  <em>Heat-strip emitted by <code>info examples/damaged_contiguous.png examples/health_contiguous.png</code> (<code>64x255 px</code>, <code>2,615</code> B: <code>163</code> white data, <code>41</code> gray parity, <code>51</code> black lost)</em>
+  <em>Heat-strip emitted by <code>info examples/damaged_contiguous.png examples/health_contiguous.png</code> (<code>64x255 px</code>, <code>19,193</code> B: <code>163</code> white data, <code>41</code> gray parity, <code>51</code> black lost)</em>
 </p>
 
 ## Why a single-file PNG archive?
@@ -100,11 +100,11 @@ flowchart LR
     D --> E["Split into 178 data strata"]
     E --> F["Cauchy RS adds 77 parity strata"]
     F --> G["16B GRD1 header + CRC32 per row"]
-    G --> H["8-bit grayscale PNG (255 rows, Z_FULL_FLUSH per row)"]
+    G --> H["8-bit grayscale PNG (255 rows, level=0 stored blocks)"]
   end
 
   subgraph Read["Read (Decode)"]
-    H2["8-bit grayscale PNG"] --> G2["Resync scanlines & check GRD1 CRC32"]
+    H2["8-bit grayscale PNG"] --> G2["Unzip or O(N) GRD1 row carve & check CRC32"]
     G2 -->|"bad CRC / filter / deflate = erasure"| F2["RS recover missing data strata"]
     F2 --> D2["Verify SHA-256"]
     D2 --> C2["zlib decompress"]
@@ -129,11 +129,11 @@ The CRC32 covers the first 12 header bytes plus the payload. Any row with a bad 
 | Guarantee | Limit |
 | --- | --- |
 | Recovers any combination of up to `77` lost rows (`30.2%` of `255`). | Losing `>= 78` rows fails cleanly and writes no output. |
-| **Image-only lossless 8-bit grayscale PNG transport** with R1 container resilience: pixel row loss, `IDAT`/`IEND` CRC mismatches, single-byte `IDAT` chunk-type flips (Hamming distance `<= 1`), `IDAT` deflate/Adler-32 byte flips, corrupted scanline filter bytes, `IDAT` insertions/deletions, inflated `IDAT` chunk lengths (clamped to EOF), shrunk `IDAT` chunk lengths (rejoined when the misread header is non-ASCII-letter bytes), missing `IEND`, and truncated `IDAT`/`IEND` chunks become recoverable row erasures via linear-time `Z_FULL_FLUSH` resync (for example, truncating a plate to `70%` still recovers when `>= 178` rows remain intact). | `IHDR` CRC and the 8-byte PNG signature remain strictly required. Truncation cutting more than `77` rows (e.g. `60%`) fails cleanly; a shrunk `IDAT` length landing on 4 random ASCII letters `[A-Za-z]{4}` (~0.2% chance) can still skip trailing rows. Because `decode_png` intentionally skips `IDAT`/`IEND` CRC checks, damaged plates may be rejected by strict decoders such as `libpng`/Pillow until `repair` rewrites a spec-compliant PNG. Does **not** survive lossy JPEG/social-media recompression, resizing, cropping, or RGB/RGBA/16-bit/palettized conversion. |
+| **Image-only lossless 8-bit grayscale PNG transport** with R1 container resilience: pixel row loss, `IDAT`/`IEND` CRC mismatches, corrupted `IDAT` chunk-type bytes (even all 4 bytes wiped), `IDAT` deflate/Adler-32 byte flips, corrupted scanline filter bytes, single/multi-byte `IDAT` insertions/deletions, inflated or shrunk `IDAT` chunk lengths (including `len=0`), missing `IEND`, and truncated `IDAT`/`IEND` chunks all fall back to an `O(N)` raw `GRD1` row carver (for example, truncating a plate to `70%` still recovers when `>= 178` rows remain intact). | `IHDR` CRC and the 8-byte PNG signature remain strictly required. Truncation cutting more than `77` rows (e.g. `60%`) fails cleanly. Because `decode_png` carves around damaged `IDAT`/`IEND` chunks, damaged plates may be rejected by strict decoders such as `libpng`/Pillow until `repair` rewrites a spec-compliant PNG. Does **not** survive lossy JPEG/social-media recompression, resizing, horizontal cropping, or RGB/RGBA/16-bit/palettized conversion. |
 | **Contents-only recovery:** recovers file bytes, directory tree, and UTF-8 relative paths verified end-to-end by SHA-256. | Extracted permissions are normalized to `0644` (files) and `0755` (directories); **mtimes, ownership, and symlinks are dropped** (symlinks/non-regular files cannot be packed). On POSIX, non-UTF-8 filename bytes follow Python's filesystem encoding (surrogate escapes). |
 | Enforces `8 MiB` packed, `64 MiB` uncompressed tar, and `10,000` entry caps symmetrically at pack and unpack (files growing mid-pack are read bounded to `st_size + 1` bytes and rejected); rejects **GNU and PAX sparse tar members** (including global PAX headers; `64 MiB` cap enforced on all members). | Oversized archives, mid-pack size changes, or sparse members are rejected before extraction; max-size plates are very wide (`~46,661x255 px` at `8 MiB`), which some viewers struggle to render. |
 | Rejects backslashes (`\`), colons (`:`), NUL bytes, trailing dots/spaces, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`) at both pack and unpack. | Files or directories using those characters/names (including valid Linux names like timestamps with `:` or `aux.c`) cannot be packed or unpacked. |
-| `pack`, `damage`, and `repair` write **atomically** via a sibling `.gr_*` temp file (`os.open` with `O_CREAT \| O_EXCL`) + `os.replace`, honoring process `umask` for new files (`0644` under standard `0022` umask) without mutating `os.umask`, and preserving an existing regular file's `0777` permission bits on overwrite (setuid/setgid/sticky stripped; symlinks not followed; including in-place `repair plate.png plate.png`), leaving targets intact on failure. | On Windows, replacing a read-only target still fails cleanly (`os.replace` raises `PermissionError`, leaving the target intact and temp cleaned up). `unpack` validates all members, paths, and SHA-256 in memory first, but writes extracted files directly; a disk-full or I/O error mid-extraction may leave partial files in `out_dir`. |
+| `pack`, `damage`, and `repair` write **atomically** via a sibling temp file (`tempfile.NamedTemporaryFile`) + `os.chmod` + `os.replace`, without mutating `os.umask`, setting new files to `0644` and preserving an existing regular file's `0777` permission bits on overwrite (setuid/setgid/sticky stripped; symlinks not followed; including in-place `repair plate.png plate.png`), leaving targets intact on failure. | On Windows, replacing a read-only target still fails cleanly (`os.replace` raises `PermissionError`, leaving the target intact and temp cleaned up). On POSIX, `0644` is applied explicitly for new files rather than inheriting a restrictive `0077` umask. `unpack` validates all members, paths, and SHA-256 in memory first, but writes extracted files directly; a disk-full or I/O error mid-extraction may leave partial files in `out_dir`. |
 | Packing the same folder twice on the same machine produces identical PNG bytes (`repair` restores identical bytes on the same machine). | Same-machine determinism only; `zlib` output can differ across OSes, architectures, and Python/`zlib` builds. |
 | Protects integrity with a 32-byte SHA-256 digest inside the RS-protected stream. | Integrity verification, not encryption; anyone with the PNG plate can inspect or unpack its contents. |
 | `info` inspects row CRCs and `stream_len` bounds without modifying files. | `recoverable: yes` confirms at least `k` valid rows and valid `stream_len` bounds; SHA-256 is verified during `unpack` and `repair`. |
@@ -144,18 +144,18 @@ The CRC32 covers the first 12 header bytes plus the payload. Any row with a bad 
 - `GF(2^8)` arithmetic uses primitive polynomial `0x11D` with precomputed `EXP` (512) and `LOG` (256) lookup tables.
 - Systematic Cauchy parity matrix (`gf_inv((k + r) ^ c)`) guarantees every square submatrix of surviving rows is invertible.
 - Cached `bytes.translate` tables and big-endian `int.from_bytes` XOR keep pure-Python RS coding fast without third-party dependencies.
-- Per-row `Z_FULL_FLUSH` sync markers (`00 00 FF FF`) in `encode_png` isolate `IDAT` deflate/Adler-32/filter-byte corruptions, truncations, and indels to affected-row erasures in `_zdec`, with a 3-rewind consecutive cap so adversarial sub-step marker runs stay `O(len(data))` (CLI geometry is fixed at `RS(178,77)`, while `RSCodec` and `unframe_rows` are parameterized).
+- Each scanline is written as its own `level=0` uncompressed stored deflate block (`<= 47,145` bytes even at 8 MiB max capacity, fitting inside a single 65,535-byte block). On any chunk/CRC/zlib damage, `decode_png` falls back to an `O(N)` raw `GRD1` byte carver — eliminating complex deflate resync state machines, recovering even 4-byte `IDAT` type wipes and shrunk `IDAT` lengths with zero heuristic guesswork (CLI geometry is fixed at `RS(178,77)`, while `RSCodec` and `unframe_rows` are parameterized).
 - Self-describing per-row `GRD1` headers resolve `(k, m, stream_len)` by unique-index majority vote (blocking naive duplicate-index flooding; CRC32 checks integrity, not cryptographic authentication).
 - The 32-byte SHA-256 digest lives inside the RS-protected stream, and decoding, decompression, path/sparse checks, and SHA-256 verification all finish before writing extracted files.
 
 ## Testing and Sprint budget
 
-Built for the Code Olympics Winter 2026 Sprint lane: Python 3.9+ standard library only, with `glassraid.py` inside the 300 counted-line budget (max line length `120` characters).
+Built for the Code Olympics Winter 2026 Sprint lane: Python 3.9+ standard library only, with `glassraid.py` at **`300 / 300`** counted lines, **0 semicolons**, **0 walrus operators**, and max line length **`120`** characters.
 
 ```text
 $ python3 -m unittest discover -s tests -v
 ...
-Ran 73 tests in 72.969s
+Ran 73 tests in 49.209s
 
 OK
 ```
@@ -172,14 +172,14 @@ $ python3 sprint_count.py
 
 - **Input & capacity:** empty folders, missing or non-directory sources, unreadable directories, pre-read `> 64 MiB` raw tar rejection (including 10 KiB record rounding), mid-pack file size change rejection (bounded read to `st_size + 1` bytes), decompression bombs, GNU/PAX sparse tar (including global PAX headers) `> 64 MiB` bypass rejection, USTAR path limits, and pack/unpack symmetry for the `10,000`-member cap.
 - **Unsafe archives & Windows safety:** symlinks, hardlinks, FIFOs, device nodes, absolute paths, `..` traversal (Zip-Slip), NUL bytes, backslashes, colons, trailing dots/spaces, Windows reserved names (`CON`..`LPT9`), duplicate keys, missing parents, file/dir collisions, truncated members, and non-empty/file/symlink targets.
-- **PNG R1 resilience & CLI:** random single/multi-byte `IDAT` body/CRC flips, targeted `IDAT`/`IEND` CRC, Adler-32, `BFINAL`, and row-filter byte flips recovering cleanly; truncation (`70%`–`99%` recovers, `60%` fails cleanly, every byte offset of a tiny PNG handled without crash), missing/truncated `IEND`, truncated trailing chunk headers, `tEXt` after `IDAT`, inflated and shrunk `IDAT` lengths (including `len=0` and multi-IDAT shrunk/corrupt-ctype chunks), single- and multi-byte `IDAT` insertions/deletions, and linear-time `_zdec` rejection of adversarial marker runs; strict rejection of `bad_ihdr_crc`, `truncated_ihdr_crc`, malformed zero-recoverable-bytes deflate, `IDAT` before `IHDR`, duplicate/missing `IHDR`, non-8-bit-grayscale PNGs, `35%` (`90`-row) loss, atomic in-place `repair` + `os.replace` failure safety + thread-safe `os.open` mode contract (no `os.umask` mutation, setuid/setgid stripping, symlink handling) + read-only target cleanup, empty-payload `cmd_info` health bar, SHA-256 tamper rejection, and ASCII-only console output on non-ASCII paths.
+- **PNG R1 resilience & CLI:** random single/multi-byte `IDAT` body/CRC flips, targeted `IDAT`/`IEND` CRC, Adler-32, `BFINAL`, and row-filter byte flips recovering cleanly; truncation (`70%`–`99%` recovers, `60%` fails cleanly, every byte offset of a tiny PNG handled without crash), missing/truncated `IEND`, truncated trailing chunk headers, `tEXt` after `IDAT`, inflated and shrunk `IDAT` lengths (including `len=0` and multi-IDAT shrunk/corrupt-ctype chunks), 4-byte `IDAT` type wipes, single- and multi-byte `IDAT` insertions/deletions, and linear-time rejection of adversarial marker runs; strict rejection of `bad_ihdr_crc`, `truncated_ihdr_crc`, malformed zero-recoverable-bytes deflate, `IDAT` before `IHDR`, duplicate/missing `IHDR`, non-8-bit-grayscale PNGs, `35%` (`90`-row) loss, atomic in-place `repair` + `os.replace` failure safety + `NamedTemporaryFile`/`os.chmod` mode contract (no `os.umask` mutation, setuid/setgid stripping, symlink handling) + read-only target cleanup, empty-payload `cmd_info` health bar, `info` never overwriting an existing map file, SHA-256 tamper rejection, and ASCII-only console output on non-ASCII paths.
 
 </details>
 
 ## Max-size benchmark
 
-- **Worst-case 77-row erasure recovery (`~8 MiB` max-size cartridge):** `1.65 s` baseline measurement (`3.60 s` re-measured on this host with Python 3.13.14 on `46661x255` PNG).
-- **Packing & encoding `8,300,000` incompressible random bytes (`8,302,709` packed, `11,903,934`-byte `46661x255` PNG):** `3.51 s` with per-row `Z_FULL_FLUSH` sync on Python 3.13.14 / Windows (`1.292 s` baseline / `2.22 s`–`2.24 s` prior Python 3.14.5 measurement).
+- **Packing & encoding `8,300,000` incompressible random bytes (`11,901,428`-byte `46661x255` PNG):** `1.33 s` on Windows Python 3.13.14 (`level=0` per-row stored blocks).
+- **Worst-case 77-row erasure recovery (`~8 MiB` max-size cartridge):** `1.58 s` on Windows Python 3.13.14 (`1.65 s` baseline measurement).
 
 ## AI usage
 

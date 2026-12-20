@@ -178,13 +178,13 @@ class TestRepair(unittest.TestCase):
         target = os.path.join(dst_dir, "t.png")
         real_open = os.open
         cases = [
-            ("new_file", None, 0o666, []),
+            ("new_file", None, 0o600, [0o644]),
             ("existing_0600", 0o100600, 0o600, [0o600]),
-            ("existing_0664", 0o100664, 0o664, [0o664]),
-            ("existing_0444", 0o100444, 0o644, [0o444]),
-            ("existing_setuid_04644", 0o104644, 0o644, [0o644]),
-            ("existing_setgid_sticky_03755", 0o103755, 0o755, [0o755]),
-            ("symlink_0777", 0o120777, 0o666, []),
+            ("existing_0664", 0o100664, 0o600, [0o664]),
+            ("existing_0444", 0o100444, 0o600, [0o444]),
+            ("existing_setuid_04644", 0o104644, 0o600, [0o644]),
+            ("existing_setgid_sticky_03755", 0o103755, 0o600, [0o755]),
+            ("symlink_0777", 0o120777, 0o600, [0o644]),
         ]
         for label, fake_mode, exp_open, exp_chmod in cases:
             with self.subTest(case=label):
@@ -207,7 +207,11 @@ class TestRepair(unittest.TestCase):
                     if isinstance(st_res, Exception)
                     else {"return_value": st_res}
                 )
+                isfile_val = fake_mode is not None and (fake_mode & 0o170000) == 0o100000
+                islink_val = fake_mode is not None and (fake_mode & 0o170000) == 0o120000
                 with mock.patch("os.umask", side_effect=AssertionError("os.umask must not be called")), \
+                        mock.patch("os.path.isfile", return_value=isfile_val), \
+                        mock.patch("os.path.islink", return_value=islink_val), \
                         mock.patch("os.lstat", **lstat_kw), \
                         mock.patch("os.name", "posix"), \
                         mock.patch("os.open", side_effect=_spy_open), \
@@ -216,7 +220,7 @@ class TestRepair(unittest.TestCase):
                 self.assertEqual(open_modes, [exp_open])
                 self.assertEqual(chmod_modes, exp_chmod)
                 self.assertEqual(self._read(target), b"line1\nline2")
-                self.assertEqual([n for n in os.listdir(dst_dir) if n.startswith(".gr_")], [])
+                self.assertEqual(os.listdir(dst_dir), ["t.png"])
 
 
 if __name__ == "__main__":
