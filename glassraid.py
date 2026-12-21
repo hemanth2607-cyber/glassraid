@@ -297,8 +297,7 @@ def open_cartridge(png_bytes):
     """Decode, RS-recover, and SHA-256-verify a GlassRAID PNG cartridge."""
     k, m, slen, shards = unframe_rows(decode_png(png_bytes)[2])
     _chk(32 < slen <= MAX_PACKED_BYTES + 32, "bad stream length")
-    decoded = RSCodec(k, m).decode(shards)
-    stream = b"".join(decoded)[:slen]
+    stream = b"".join(RSCodec(k, m).decode(shards))[:slen]
     _chk(hashlib.sha256(stream[32:]).digest() == stream[:32], "SHA-256 verification failed")
     return stream[32:]
 
@@ -351,11 +350,9 @@ def cmd_demo(args):
         s, e = cart.index(b"IDAT") + 4, len(cart) - 16
         mid, fl = (s + e) // 2, bytearray(cart)
         for p in rng.sample(range(s, e), 20): fl[p] ^= 1
-        for label, dmg in (("scattered 20%", damage_png_bytes(cart, 20, seed=42)[2]),
-                           ("truncated 25%", cart[:len(cart) * 3 // 4]), ("20 byte flips", bytes(fl)),
-                           ("contiguous 20%", damage_png_bytes(cart, 20, True, 42)[2]),
-                           ("1-byte delete", cart[:mid] + cart[mid+1:]),
-                           ("flip+crop 50", encode_png(decode_png(cart)[2][::-1][50:]))):
+        for label, dmg in (("scattered 20%", damage_png_bytes(cart, 20, 0, 42)[2]), ("20 byte flips", bytes(fl)),
+            ("contiguous 20%", damage_png_bytes(cart, 20, 1, 42)[2]), ("truncated 25%", cart[:len(cart) * 3 // 4]),
+            ("1-byte delete", cart[:mid]+cart[mid+1:]), ("flip+crop 50", encode_png(decode_png(cart)[2][::-1][50:]))):
             _chk(open_cartridge(dmg) == orig, f"demo failed: {label}")
             print(f"demo {label}: recovered")
         print(f"demo ok: sha256={hashlib.sha256(orig).hexdigest()}")
@@ -383,6 +380,9 @@ def main(argv=None):
     try:
         if a.cmd == "pack":
             out = os.path.join(a.dest or ".", a.name if a.name.lower().endswith(".png") else a.name + ".png")
+            sr, or_ = os.path.normcase(os.path.realpath(a.src)).rstrip(os.sep), os.path.normcase(os.path.realpath(out))
+            _chk(not os.path.lexists(out), "output already exists", out)
+            _chk(or_ != sr and not or_.startswith(sr + os.sep), "output inside source folder", out)
             _io(out, build_cartridge(a.src), atomic=True)
             print(f"packed {ascii(a.src)} -> {ascii(out)}")
         elif a.cmd == "damage":

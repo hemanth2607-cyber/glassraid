@@ -323,10 +323,14 @@ class TestCLIEndToEnd(unittest.TestCase):
             with open(target, "wb") as fh:
                 fh.write(b"old-sentinel")
 
+            self._assert_failure(_run_cli("pack", src, target))
+            with open(target, "rb") as fh:
+                self.assertEqual(fh.read(), b"old-sentinel")
+
+            os.remove(target)
             self._assert_success(_run_cli("pack", src, target))
             with open(target, "rb") as fh:
                 packed_bytes = fh.read()
-            self.assertNotEqual(packed_bytes, b"old-sentinel")
             orig = glassraid.open_cartridge(packed_bytes)
 
             self._assert_success(_run_cli("damage", target, target, "--percent", "20", "--seed", "42"))

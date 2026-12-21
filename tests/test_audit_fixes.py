@@ -89,5 +89,37 @@ class TestBug1PaxLongNames(unittest.TestCase):
             self.assertIn(bad, str(ctx.exception))
 
 
+class TestBug2And3PackTargetGuards(unittest.TestCase):
+    """Bug 2: pack refuses existing output. Bug 3: pack refuses writing inside src_dir."""
+
+    def test_pack_refuses_to_overwrite_existing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            os.makedirs(src)
+            with open(os.path.join(src, "a.txt"), "wb") as fh:
+                fh.write(b"hello")
+            target = os.path.join(tmp, "exists.png")
+            with open(target, "wb") as fh:
+                fh.write(b"KEEP_ME")
+            proc = _cli("pack", src, target)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn(b"Traceback", proc.stderr)
+            with open(target, "rb") as fh:
+                self.assertEqual(fh.read(), b"KEEP_ME")
+
+    def test_pack_refuses_output_inside_source_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            os.makedirs(os.path.join(src, "sub"))
+            with open(os.path.join(src, "a.txt"), "wb") as fh:
+                fh.write(b"hello")
+            for name, dest in (("out.png", src), ("out2", os.path.join(src, "sub"))):
+                with self.subTest(name=name, dest=dest):
+                    proc = _cli("pack", src, name, dest)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertNotIn(b"Traceback", proc.stderr)
+                    self.assertFalse(os.path.lexists(os.path.join(dest, name if name.endswith(".png") else name + ".png")))
+
+
 if __name__ == "__main__":
     unittest.main()
