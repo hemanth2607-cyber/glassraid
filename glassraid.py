@@ -149,7 +149,7 @@ def decode_png(data):
             w, h = nw, nh
         elif w and ctype == b"IDAT": idats.append(chunk)
         elif ctype == b"IEND": break
-        elif w and not (ctype[0] & 0x20): bad_c = True
+        elif not (ctype[0] & 0x20): bad_c = True
     _chk(w > 0, "incomplete PNG stream")
     stride, blob = 1 + w, b"".join(idats)
     try:
@@ -166,7 +166,7 @@ def decode_png(data):
             cpos = data.find(MAGIC, cpos + (w if hit else 1))
         # Carve GRD1 rows before rejecting unknown critical chunks so 4-byte IDAT wipes recover.
         if carved: return w, h, carved
-        if not idats or bad_c or "size" in str(exc): raise
+        if not idats or bad_c or str(exc) == "bad compressed size": raise
         raw, clean = _zdec(blob, h * stride, forgive=True), False
     rows, prev = [], b"\x00" * w
     for off in range(0, h * stride, stride):
@@ -316,7 +316,7 @@ def damage_png_bytes(png_bytes, percent, contiguous=False, seed=None):
 
 def cmd_unpack(args):
     """Verify and unpack args.cartridge into args.out (default ./<stem>)."""
-    out = args.out or os.path.splitext(os.path.basename(args.cartridge))[0]
+    out = os.path.splitext(os.path.basename(args.cartridge))[0] if args.out is None else args.out
     print(f"unpacked {unpack_bytes(open_cartridge(_io(args.cartridge)), out)} entries -> {ascii(out)}")
 
 
@@ -392,7 +392,7 @@ def main(argv=None):
         else:
             {"unpack": cmd_unpack, "repair": cmd_repair, "info": cmd_info, "demo": cmd_demo}[a.cmd](a)
         return 0
-    except (GlassRAIDError, OSError) as exc:
+    except (GlassRAIDError, OSError, UnicodeError) as exc:
         print(f"error: {str(exc).encode('ascii', 'replace').decode('ascii')}", file=sys.stderr)
         return 1
 
