@@ -135,40 +135,41 @@ def _unfilter_row(ftype, scan, prev):
 
 
 def decode_png(data):
-    """Decode an 8-bit grayscale PNG (filters 0..4), carving intact GRD1 rows on container damage."""
-    _chk(data[:8] == PNG_SIG, "not a PNG file")
+    """Decode an 8-bit grayscale PNG (filters 0..4), carving intact GRD1 rows on any container/header damage."""
     pos, w, h, idats, bad_c = 8, 0, 0, [], False
-    while pos + 12 <= len(data):
-        length, ctype = struct.unpack_from(">I4s", data, pos)
-        end = min(pos + 12 + length, len(data))
-        rcrc, chunk, pos = int.from_bytes(data[end - 4 : end], "big"), data[pos + 8 : end - 4], end
-        if ctype == b"IHDR":
-            _chk(len(chunk) == 13 and _crc(ctype, chunk) == rcrc, "PNG chunk CRC mismatch")
-            nw, nh, *fmt = struct.unpack(">IIBBBBB", chunk)
-            _chk(not w and nw and 0 < nh <= 4096 and fmt == [8,0,0,0,0] and nh*(1+nw) <= MAX_RAW_BYTES, "bad PNG IHDR")
-            w, h = nw, nh
-        elif w and ctype == b"IDAT": idats.append(chunk)
-        elif ctype == b"IEND": break
-        elif not (ctype[0] & 0x20): bad_c = True
-    _chk(w > 0, "incomplete PNG stream")
-    stride, blob = 1 + w, b"".join(idats)
     try:
-        _chk(idats and not bad_c, "unsupported PNG chunk")
-        raw, clean = _zdec(blob, h * stride, exact=True), True
+        _chk(data[:8] == PNG_SIG, "not a PNG file")
+        while pos + 12 <= len(data):
+            length, ctype = struct.unpack_from(">I4s", data, pos)
+            end = min(pos + 12 + length, len(data))
+            rcrc, chunk, pos = int.from_bytes(data[end - 4 : end], "big"), data[pos + 8 : end - 4], end
+            if ctype == b"IHDR":
+                _chk(len(chunk) == 13 and _crc(ctype, chunk) == rcrc, "PNG chunk CRC mismatch")
+                nw, nh, *fmt = struct.unpack(">IIBBBBB", chunk)
+                # 4096-row cap blocks tiny-PNG row bombs; 64<<20 == MAX_RAW_BYTES.
+                _chk(not w and nw and 0 < nh <= 4096 and fmt == [8, 0, 0, 0, 0] and nh*(1+nw) <= 64<<20, "bad PNG IHDR")
+                w, h = nw, nh
+            elif w and ctype == b"IDAT": idats.append(chunk)
+            elif ctype == b"IEND": break
+            elif not (ctype[0] & 0x20): bad_c = True
+        _chk(w > 0 and idats and not bad_c, "incomplete PNG stream" if not w else "unsupported PNG chunk")
+        raw, clean = _zdec(b"".join(idats), h * (1 + w), exact=True), True
     except GlassRAIDError as exc:
-        carved, cpos, left = [], data.find(MAGIC, 8), max(512, 4 * len(data) // max(w, 16))
-        while w >= 16 and left and 0 <= cpos <= len(data) - w:
-            row = data[cpos : cpos + w]
-            _, idx, rk, rm, flags, _, rcrc = struct.unpack_from(HDR_FMT, row)
-            left -= 1
-            hit = not flags and rk and rm and idx < rk + rm <= 255 and _crc(row[:12], row[16:]) == rcrc
+        # Carve GRD1 rows before rejecting unknown critical chunks or bad headers so sig/IHDR/IDAT wipes recover.
+        carved, cpos, budget = [], data.find(MAGIC), max(65536, 4 * len(data))
+        while budget > 0 and 0 <= cpos <= len(data) - 16:
+            _, idx, rk, rm, flags, rlen, rcrc = struct.unpack_from(HDR_FMT, data, cpos)
+            rw = w or (16 + math.ceil(rlen / rk) if rk and 32 < rlen <= MAX_PACKED_BYTES + 32 else 0)
+            row = data[cpos : cpos + rw] if rw >= 16 and cpos + rw <= len(data) else b""
+            hit = bool(row) and not flags and rk and rm and idx < rk + rm <= 255
+            budget -= rw if hit else 0
+            hit = hit and _crc(row[:12], row[16:]) == rcrc
             if hit: carved.append(row)
-            cpos = data.find(MAGIC, cpos + (w if hit else 1))
-        # Carve GRD1 rows before rejecting unknown critical chunks so 4-byte IDAT wipes recover.
-        if carved: return w, h, carved
-        if not idats or bad_c or str(exc) == "bad compressed size": raise
-        raw, clean = _zdec(blob, h * stride, forgive=True), False
-    rows, prev = [], b"\x00" * w
+            cpos = data.find(MAGIC, cpos + (rw if hit else 1))
+        if carved: return w or len(carved[0]), h or len(carved), carved
+        if not w or not idats or bad_c or str(exc) == "bad compressed size": raise
+        raw, clean = _zdec(b"".join(idats), h * (1 + w), forgive=True), False
+    rows, prev, stride = [], b"\x00" * w, 1 + w
     for off in range(0, h * stride, stride):
         _chk(raw[off] <= 4 or not clean, "unsupported PNG filter")
         prev = b"\x00" * w if raw[off] > 4 else _unfilter_row(raw[off], raw[off + 1 : off + stride], prev)
@@ -178,17 +179,16 @@ def decode_png(data):
 
 def _zdec(data, limit, exact=False, forgive=False):
     """Decompress zlib data up to limit; forgive=True tolerates corrupt trailer/tail on raw deflate."""
+    raw = b""
     try:
         dec = zlib.decompressobj()
         raw = dec.decompress(data, limit + 1)
-    except zlib.error as exc:
-        _chk(forgive, f"zlib error: {ascii(str(exc))}")
-        raw = b""
-    else:
         if dec.eof and not dec.unconsumed_tail and not dec.unused_data:
             _chk(len(raw) == limit if exact else len(raw) <= limit, "bad compressed size")
             return raw
-        _chk(forgive and len(raw) <= limit, "bad compressed data")
+    except zlib.error as exc:
+        _chk(forgive, f"zlib error: {ascii(str(exc))}")
+    _chk(forgive and len(raw) <= limit, "bad compressed data")
     try: out = zlib.decompressobj(-15).decompress(data[2:], limit + 1)
     except zlib.error: out = raw[:limit]
     _chk(out and len(out) <= limit, "bad compressed data")
@@ -196,20 +196,22 @@ def _zdec(data, limit, exact=False, forgive=False):
 
 
 def _io(path, data=None, atomic=False, limit=None):
-    """Read or write binary file data (optionally atomic), wrapping OSError into GlassRAIDError."""
+    """Read or write binary file data (optionally atomic with fsync), wrapping OSError into GlassRAIDError."""
     tmp = None
     try:
         if data is None or not atomic:
             with open(path, "rb" if data is None else "wb") as fh:
                 return fh.read(-1 if limit is None else limit + 1) if data is None else fh.write(data)
         mode = os.lstat(path).st_mode & 0o777 if os.path.isfile(path) and not os.path.islink(path) else None
-        with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)), delete=False) as fh:
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)), delete=False, buffering=0) as fh:
             tmp = fh.name
             fh.write(data)
+            os.fsync(fh.fileno())
         os.chmod(tmp, (0o644 if mode is None else mode) | (0o200 if os.name == "nt" else 0))
         os.replace(tmp, path)
     except OSError as exc:
-        if tmp and os.path.lexists(tmp): os.unlink(tmp)
+        if tmp and os.path.lexists(tmp):
+            os.unlink(tmp)
         raise GlassRAIDError(f"I/O error for {ascii(path)}") from exc
 
 
@@ -241,7 +243,6 @@ def pack_dir(src_dir):
         with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
             for rel, data in sorted(entries):
                 cur, ti = rel, tarfile.TarInfo(rel)
-                # tarfile.DIRTYPE == b"5", tarfile.REGTYPE == b"0"
                 ti.type, ti.mode, ti.size = (b"5", 0o755, 0) if data is None else (b"0", 0o644, len(data))
                 tf.addfile(ti, None if data is None else io.BytesIO(data))
     except (ValueError, tarfile.TarError) as exc:
@@ -343,16 +344,14 @@ def cmd_info(args):
 def cmd_demo(args):
     """Run an in-temp-dir demo: row loss, truncation, byte flips, indel, and vertical flip+crop recovery."""
     with tempfile.TemporaryDirectory() as src:
-        rng = random.Random(2026)
-        _io(os.path.join(src, "a.bin"), rng.randbytes(102400))
+        _io(os.path.join(src, "a.bin"), random.Random(2026).randbytes(102400))
         orig = pack_dir(src)
         cart = seal(orig)
-        s, e = cart.index(b"IDAT") + 4, len(cart) - 16
-        mid, fl = (s + e) // 2, bytearray(cart)
-        for p in rng.sample(range(s, e), 20): fl[p] ^= 1
-        for label, dmg in (("scattered 20%", damage_png_bytes(cart, 20, 0, 42)[2]), ("20 byte flips", bytes(fl)),
-            ("contiguous 20%", damage_png_bytes(cart, 20, 1, 42)[2]), ("truncated 25%", cart[:len(cart) * 3 // 4]),
-            ("1-byte delete", cart[:mid]+cart[mid+1:]), ("flip+crop 50", encode_png(decode_png(cart)[2][::-1][50:]))):
+        fl, s, e = bytearray(cart), cart.index(b"IDAT") + 4, len(cart) - 16
+        for p in random.Random(2026).sample(range(s, e), 20): fl[p] ^= 1
+        for label, dmg in (("scattered 20%", damage_png_bytes(cart, 20, False, 42)[2]), ("20 byte flips", bytes(fl)),
+            ("contiguous 20%", damage_png_bytes(cart, 20, True, 42)[2]), ("truncated 25%", cart[:len(cart) * 3 // 4]),
+            ("1-byte delete", cart[:s+99]+cart[s+100:]), ("flip+crop 50", encode_png(decode_png(cart)[2][::-1][50:]))):
             _chk(open_cartridge(dmg) == orig, f"demo failed: {label}")
             print(f"demo {label}: recovered")
         print(f"demo ok: sha256={hashlib.sha256(orig).hexdigest()}")
@@ -365,8 +364,7 @@ def build_parser():
     for name, pos in (("pack", ("src", "name", "?dest")), ("unpack", ("cartridge", "?out")), ("repair", ("src", "out")),
                       ("info", ("cartridge", "?map")), ("damage", ("src", "out")), ("demo", ())):
         sp = sub.add_parser(name)
-        for arg in pos:
-            sp.add_argument(arg.lstrip("?"), **({"nargs": "?"} if arg.startswith("?") else {}))
+        for arg in pos: sp.add_argument(arg.lstrip("?"), **({"nargs": "?"} if arg.startswith("?") else {}))
         if name == "damage":
             sp.add_argument("--percent", type=float, required=True)
             sp.add_argument("--contiguous", action="store_true")
@@ -380,9 +378,11 @@ def main(argv=None):
     try:
         if a.cmd == "pack":
             out = os.path.join(a.dest or ".", a.name if a.name.lower().endswith(".png") else a.name + ".png")
-            sr, or_ = os.path.normcase(os.path.realpath(a.src)).rstrip(os.sep), os.path.normcase(os.path.realpath(out))
             _chk(not os.path.lexists(out), "output already exists", out)
-            _chk(or_ != sr and not or_.startswith(sr + os.sep), "output inside source folder", out)
+            cur, parent = os.path.abspath(out), ""
+            while cur != parent and os.path.exists(a.src):
+                _chk(not (os.path.exists(cur) and os.path.samefile(cur, a.src)), "output inside source folder", out)
+                parent, cur = cur, os.path.dirname(cur)
             _io(out, build_cartridge(a.src), atomic=True)
             print(f"packed {ascii(a.src)} -> {ascii(out)}")
         elif a.cmd == "damage":

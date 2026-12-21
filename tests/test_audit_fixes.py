@@ -137,5 +137,84 @@ class TestBug5PngHeightCap(unittest.TestCase):
             glassraid.decode_png(png)
 
 
+class TestHeaderFlipFsyncAndSamefile(unittest.TestCase):
+    """Bug 6 (fsync), Bug 7 (sig/IHDR recovery), and case/symlink-safe pack guard."""
+
+    def test_every_single_byte_flip_in_cartridge_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            os.makedirs(src)
+            with open(os.path.join(src, "a.bin"), "wb") as fh:
+                fh.write(random.Random(7).randbytes(4000))
+            orig = glassraid.pack_dir(src)
+            cart = glassraid.seal(orig)
+            for idx in range(len(cart)):
+                mut = bytearray(cart)
+                mut[idx] ^= 0x01
+                with self.subTest(byte_index=idx):
+                    self.assertEqual(glassraid.open_cartridge(bytes(mut)), orig)
+            # Stripping the entire PNG signature + IHDR + IDAT header (first 40 bytes) still recovers.
+            self.assertEqual(glassraid.open_cartridge(cart[40:]), orig)
+
+    def test_forged_header_flood_stays_linear(self) -> None:
+        import time
+
+        fake_hdr = struct.pack(">4sBBBBI", b"GRD1", 0, 178, 77, 0, 8_000_000) + b"\x00\x00\x00\x00"
+        flood = b"BADPNG!!" + fake_hdr * 40000
+        t0 = time.perf_counter()
+        with self.assertRaises(glassraid.GlassRAIDError):
+            glassraid.decode_png(flood)
+        self.assertLess(time.perf_counter() - t0, 1.0)
+
+    def test_atomic_io_calls_fsync_before_replace(self) -> None:
+        events: list[str] = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def _spy_fsync(fd: int) -> None:
+            events.append("fsync")
+            real_fsync(fd)
+
+        def _spy_replace(src: str, dst: str) -> None:
+            events.append("replace")
+            real_replace(src, dst)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "durable.bin")
+            with mock.patch("os.fsync", side_effect=_spy_fsync), \
+                    mock.patch("os.replace", side_effect=_spy_replace):
+                glassraid._io(target, b"x" * 100000, atomic=True)
+            self.assertEqual(events, ["fsync", "replace"])
+            with open(target, "rb") as fh:
+                self.assertEqual(fh.read(), b"x" * 100000)
+
+    def test_pack_refuses_nested_missing_subdir_and_samefile_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            os.makedirs(src)
+            with open(os.path.join(src, "a.txt"), "wb") as fh:
+                fh.write(b"hello")
+            nested_missing = os.path.join(src, "newdir", "out.png")
+            proc = _cli("pack", src, nested_missing)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(b"output inside source folder", proc.stderr)
+            self.assertFalse(os.path.lexists(nested_missing))
+
+            # Simulate APFS/NTFS case difference by mocking os.path.samefile on the matching dir.
+            real_samefile = os.path.samefile
+
+            def _case_samefile(a: str, b: str) -> bool:
+                return a.lower() == b.lower() or real_samefile(a, b)
+
+            import io as _io_mod
+
+            buf = _io_mod.StringIO()
+            case_out = os.path.join(tmp, "SRC", "out.png")
+            with mock.patch("os.path.samefile", side_effect=_case_samefile), \
+                    mock.patch("os.path.exists", side_effect=lambda p: True if p.endswith(("SRC", "src")) else os.path.lexists(p)), \
+                    mock.patch("sys.stderr", buf):
+                self.assertEqual(glassraid.main(["pack", src, case_out]), 1)
+            self.assertIn("output inside source folder", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
