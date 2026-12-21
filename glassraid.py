@@ -209,8 +209,7 @@ def _io(path, data=None, atomic=False, limit=None):
         os.chmod(tmp, (0o644 if mode is None else mode) | (0o200 if os.name == "nt" else 0))
         os.replace(tmp, path)
     except OSError as exc:
-        if tmp and os.path.lexists(tmp):
-            os.unlink(tmp)
+        if tmp and os.path.lexists(tmp): os.unlink(tmp)
         raise GlassRAIDError(f"I/O error for {ascii(path)}") from exc
 
 
@@ -221,9 +220,9 @@ def _unsafe(parts):
 
 
 def pack_dir(src_dir):
-    """Deterministically pack src_dir into a zlib-compressed USTAR archive."""
+    """Deterministically pack src_dir into a zlib-compressed PAX archive."""
     _chk(os.path.isdir(src_dir), "missing directory", src_dir)
-    entries, raw_total, buf = [], 0, io.BytesIO()
+    entries, raw_total, buf, cur = [], 0, io.BytesIO(), ""
     for root, dirs, files in os.walk(src_dir, onerror=lambda e: _chk(False, "cannot read", e.filename)):
         dirs[:], files[:] = sorted(dirs), sorted(files)
         for name in dirs + files:
@@ -239,14 +238,15 @@ def pack_dir(src_dir):
             entries.append((rel, data))
     _chk(entries, "cannot pack empty folder")
     try:
-        with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
             for rel, data in sorted(entries):
-                ti = tarfile.TarInfo(rel)
+                cur, ti = rel, tarfile.TarInfo(rel)
                 # tarfile.DIRTYPE == b"5", tarfile.REGTYPE == b"0"
                 ti.type, ti.mode, ti.size = (b"5", 0o755, 0) if data is None else (b"0", 0o644, len(data))
                 tf.addfile(ti, None if data is None else io.BytesIO(data))
     except (ValueError, tarfile.TarError) as exc:
-        raise GlassRAIDError(f"pack error: {ascii(str(exc))}") from exc
+        raise GlassRAIDError(f"pack error ({ascii(cur)}): {ascii(str(exc))}") from exc
+    _chk(buf.tell() <= MAX_RAW_BYTES, "folder too large, max 64 MB")
     packed = zlib.compress(buf.getvalue())
     _chk(len(packed) <= MAX_PACKED_BYTES, "packed archive exceeds 8 MB limit")
     return packed

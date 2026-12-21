@@ -1,0 +1,93 @@
+"""Targeted reproduction & regression tests for the audit bug-fix pass."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import random
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest import mock
+import zlib
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GLASSRAID_PY = os.path.join(REPO_ROOT, "glassraid.py")
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+import glassraid  # noqa: E402
+
+
+def _cli(*args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        [sys.executable, GLASSRAID_PY, *args],
+        capture_output=True,
+        check=False,
+    )
+
+
+class TestBug1PaxLongNames(unittest.TestCase):
+    """Bug 1 & 4: long filenames (>100 bytes) pack and unpack cleanly via PAX_FORMAT."""
+
+    def test_long_filename_and_nested_path_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            os.makedirs(src)
+            long_name = ("a" * 120) + ".txt"
+            with open(os.path.join(src, long_name), "wb") as fh:
+                fh.write(b"long-name-payload")
+
+            nested = os.path.join(src, "d" * 60, "e" * 60)
+            os.makedirs(nested)
+            nested_name = ("f" * 60) + ".bin"
+            with open(os.path.join(nested, nested_name), "wb") as fh:
+                fh.write(b"nested-payload")
+
+            packed = glassraid.pack_dir(src)
+            out = os.path.join(tmp, "out")
+            glassraid.unpack_bytes(packed, out)
+            with open(os.path.join(out, long_name), "rb") as fh:
+                self.assertEqual(fh.read(), b"long-name-payload")
+            with open(os.path.join(out, "d" * 60, "e" * 60, nested_name), "rb") as fh:
+                self.assertEqual(fh.read(), b"nested-payload")
+
+    def test_long_name_near_64mb_never_creates_unpackable_archive(self) -> None:
+        # 512 (PAX hdr) + 512 (PAX data) + 512 (file hdr) + 67101184 (file) + 1024 (EOF)
+        # = 67103744 -> padded to 10240-byte records = 67112960 > 64 MiB (67108864).
+        file_size = 67101184
+        long_name = ("z" * 120) + ".bin"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            os.makedirs(src)
+            fpath = os.path.join(src, long_name)
+            with open(fpath, "wb") as fh:
+                fh.seek(file_size - 1)
+                fh.write(b"\x00")
+            try:
+                packed = glassraid.pack_dir(src)
+            except glassraid.GlassRAIDError:
+                return
+            out = os.path.join(tmp, "out")
+            glassraid.unpack_bytes(packed, out)
+            self.assertEqual(os.path.getsize(os.path.join(out, long_name)), file_size)
+
+    def test_tar_error_reports_failing_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            os.makedirs(src)
+            bad = "problem_entry.txt"
+            with open(os.path.join(src, bad), "wb") as fh:
+                fh.write(b"x")
+            with mock.patch.object(tarfile.TarFile, "addfile", side_effect=ValueError("boom")):
+                with self.assertRaises(glassraid.GlassRAIDError) as ctx:
+                    glassraid.pack_dir(src)
+            self.assertIn(bad, str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -472,22 +472,20 @@ class TestCLIFailureCases(_CLITestMixin):
             proc = _run_cli("pack", src, out_png)
             self.assert_cli_failure(proc, absent_path=out_png)
 
-    def test_pack_ustar_invalid_names_fail_without_output(self) -> None:
+    def test_pack_pax_long_names_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src_long_name = os.path.join(tmp, "long_name")
             os.makedirs(src_long_name)
-            with open(
-                os.path.join(src_long_name, ("a" * 101) + ".txt"), "wb"
-            ) as fh:
+            long_name = ("a" * 101) + ".txt"
+            with open(os.path.join(src_long_name, long_name), "wb") as fh:
                 fh.write(b"x")
 
-            with self.assertRaises(GlassRAIDError):
-                glassraid.pack_dir(src_long_name)
-
-            out_png1 = os.path.join(tmp, "bad_name.png")
-            self.assert_cli_failure(
-                _run_cli("pack", src_long_name, out_png1), absent_path=out_png1
-            )
+            out_png1 = os.path.join(tmp, "long_name.png")
+            out_dir1 = os.path.join(tmp, "out1")
+            self.assert_cli_success(_run_cli("pack", src_long_name, out_png1))
+            self.assert_cli_success(_run_cli("unpack", out_png1, out_dir1))
+            with open(os.path.join(out_dir1, long_name), "rb") as fh:
+                self.assertEqual(fh.read(), b"x")
 
             src_long_path = os.path.join(tmp, "long_path")
             deep_dir = os.path.join(src_long_path, "d" * 90, "e" * 90)
@@ -499,13 +497,12 @@ class TestCLIFailureCases(_CLITestMixin):
             except OSError:
                 return
 
-            with self.assertRaises(GlassRAIDError):
-                glassraid.pack_dir(src_long_path)
-
-            out_png2 = os.path.join(tmp, "bad_path.png")
-            self.assert_cli_failure(
-                _run_cli("pack", src_long_path, out_png2), absent_path=out_png2
-            )
+            out_png2 = os.path.join(tmp, "long_path.png")
+            out_dir2 = os.path.join(tmp, "out2")
+            self.assert_cli_success(_run_cli("pack", src_long_path, out_png2))
+            self.assert_cli_success(_run_cli("unpack", out_png2, out_dir2))
+            with open(os.path.join(out_dir2, "d" * 90, "e" * 90, ("f" * 80) + ".txt"), "rb") as fh:
+                self.assertEqual(fh.read(), b"y")
 
     def test_unpack_refuses_existing_non_empty_dir_and_existing_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
