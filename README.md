@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/dependencies-stdlib%20only-2E7D32?style=flat-square" alt="stdlib only">
   <img src="https://img.shields.io/badge/Code%20Olympics%202026-Sprint-1565C0?style=flat-square" alt="Code Olympics 2026 Sprint">
   <img src="https://img.shields.io/badge/counted%20lines-300%2F300-2E7D32?style=flat-square" alt="counted lines 300/300">
-  <img src="https://img.shields.io/badge/tests-100%20passing-2E7D32?style=flat-square" alt="tests 100 passing">
+  <img src="https://img.shields.io/badge/tests-99%20passing-2E7D32?style=flat-square" alt="tests 99 passing">
 </p>
 
 <p>
@@ -160,8 +160,8 @@ Built for the Code Olympics Winter 2026 Sprint lane: Python 3.9+ standard librar
 ```text
 $ python3 -m unittest discover -s tests -v
 ...
-Ran 100 tests in 43.368s   # Linux (WSL Ubuntu, Python 3.14.4)
-Ran 100 tests in 107.864s  # Windows 11 (Python 3.14.5)
+Ran 99 tests in 45.888s   # Linux (WSL Ubuntu, Python 3.14.4)
+Ran 99 tests in 114.208s  # Windows 11 (Python 3.14.5)
 
 OK
 ```
@@ -174,7 +174,7 @@ $ python3 sprint_count.py
 ```
 
 <details>
-<summary>Edge cases covered (100 tests across 8 modules)</summary>
+<summary>Edge cases covered (99 tests across 8 modules)</summary>
 
 - **Input & capacity:** empty folders, missing or non-directory sources, unreadable directories, pre-read `> 64 MiB` raw tar rejection (including 10 KiB record rounding), post-tar `buf.tell() <= 64 MiB` cap for PAX headers, mid-pack file size change rejection (bounded read to `st_size + 1` bytes), default `limit=MAX_RAW_BYTES` (`64 MiB`) cartridge read bound and pre-carver `PNG too large` check in `decode_png`, decompression bombs, GNU/PAX sparse tar (including global PAX headers) `> 64 MiB` bypass rejection, **long filenames (`> 100` bytes) and nested long paths via `PAX_FORMAT`**, tar error messages naming the failing file, `pack` refusing to overwrite existing files or write inside the source folder (via `os.path.samefile`, incl. missing nested subdirs and case-insensitive aliases), and pack/unpack symmetry for the `10,000`-member cap.
 - **Unsafe archives & Windows safety:** symlinks, hardlinks, FIFOs, device nodes, absolute paths, `..` traversal (Zip-Slip), ASCII control bytes (`ord < 32`, incl. NUL/`\n`), Windows-illegal chars (`\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`), trailing dots/spaces, Windows reserved names (`CON`..`LPT9`), console device names (`CONIN$`, `CONOUT$`), duplicate keys, dir-vs-file case collisions (`case-colliding tar path`, both orders), missing parents, file/dir collisions, truncated members, and non-empty/file/symlink targets (including normalized trailing-slash and dot symlinks like `sym/`, `sym/.`, and `broken_sym/`).

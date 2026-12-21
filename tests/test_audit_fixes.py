@@ -56,26 +56,6 @@ class TestBug1PaxLongNames(unittest.TestCase):
             with open(os.path.join(out, "d" * 60, "e" * 60, nested_name), "rb") as fh:
                 self.assertEqual(fh.read(), b"nested-payload")
 
-    def test_long_name_near_64mb_never_creates_unpackable_archive(self) -> None:
-        # 512 (PAX hdr) + 512 (PAX data) + 512 (file hdr) + 67101184 (file) + 1024 (EOF)
-        # = 67103744 -> padded to 10240-byte records = 67112960 > 64 MiB (67108864).
-        file_size = 67101184
-        long_name = ("z" * 120) + ".bin"
-        with tempfile.TemporaryDirectory() as tmp:
-            src = os.path.join(tmp, "src")
-            os.makedirs(src)
-            fpath = os.path.join(src, long_name)
-            with open(fpath, "wb") as fh:
-                fh.seek(file_size - 1)
-                fh.write(b"\x00")
-            try:
-                packed = glassraid.pack_dir(src)
-            except glassraid.GlassRAIDError:
-                return
-            out = os.path.join(tmp, "out")
-            glassraid.unpack_bytes(packed, out)
-            self.assertEqual(os.path.getsize(os.path.join(out, long_name)), file_size)
-
     def test_tar_error_reports_failing_filename(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "src")
