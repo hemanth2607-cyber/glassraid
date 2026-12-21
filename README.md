@@ -13,6 +13,12 @@
   <img src="https://img.shields.io/badge/tests-85%20passing-2E7D32?style=flat-square" alt="tests 85 passing">
 </p>
 
+<p>
+  <a href="https://hemanth2607-cyber.github.io/glassraid-demo/"><strong>Try the live browser demo →</strong></a>
+  <br>
+  <sub>Runs unmodified <code>glassraid.py</code> locally via Pyodide WebAssembly in a separate repo — zero uploads, break &amp; repair the PNG in your browser.</sub>
+</p>
+
 </div>
 
 ## Visual health & examples (`examples/`)
