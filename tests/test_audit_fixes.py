@@ -216,5 +216,156 @@ class TestHeaderFlipFsyncAndSamefile(unittest.TestCase):
             self.assertIn("output inside source folder", buf.getvalue())
 
 
+class TestShortWriteBoundsSymAndCaseCollisions(unittest.TestCase):
+    """Regression tests for short writes, MAX_RAW_BYTES read bounds, sym/., case collisions, and empty map."""
+
+    def test_atomic_io_handles_unbuffered_short_writes(self) -> None:
+        payload = b"GlassRAID-short-write-check-" * 10
+        events: list[str] = []
+        write_chunks: list[int] = []
+        real_ntf = tempfile.NamedTemporaryFile
+        real_fsync, real_replace = os.fsync, os.replace
+
+        class _ShortWriteWrapper:
+            def __init__(self, fh):
+                self._fh = fh
+                self.name = fh.name
+
+            def __enter__(self):
+                self._fh.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self._fh.__exit__(*exc)
+
+            def write(self, data: bytes) -> int:
+                n = min(3, len(data))
+                write_chunks.append(n)
+                return self._fh.write(data[:n])
+
+            def fileno(self) -> int:
+                return self._fh.fileno()
+
+        def _spy_fsync(fd: int) -> None:
+            events.append("fsync")
+            real_fsync(fd)
+
+        def _spy_replace(src: str, dst: str) -> None:
+            events.append("replace")
+            real_replace(src, dst)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "short.bin")
+            with mock.patch("tempfile.NamedTemporaryFile", side_effect=lambda **kw: _ShortWriteWrapper(real_ntf(**kw))), \
+                    mock.patch("os.fsync", side_effect=_spy_fsync), \
+                    mock.patch("os.replace", side_effect=_spy_replace):
+                glassraid._io(target, payload, atomic=True)
+            self.assertEqual(events, ["fsync", "replace"])
+            self.assertGreater(len(write_chunks), 1)
+            self.assertEqual(sum(write_chunks), len(payload))
+            with open(target, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+
+    def test_io_read_and_decode_png_bound_max_raw_bytes(self) -> None:
+        limit = glassraid.MAX_RAW_BYTES
+        read_sizes: list[int] = []
+        real_open = open
+
+        class _InfiniteReader:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, n: int = -1) -> bytes:
+                read_sizes.append(n)
+                return b"\x00" * n if n >= 0 else b""
+
+        with mock.patch("builtins.open", side_effect=lambda p, m="rb": _InfiniteReader() if p == "<inf>" else real_open(p, m)):
+            data = glassraid._io("<inf>")
+        self.assertEqual(read_sizes, [limit + 1])
+        self.assertEqual(len(data), limit + 1)
+
+        oversized = b"\x00" * (limit + 1)
+        with self.assertRaisesRegex(glassraid.GlassRAIDError, "PNG too large"):
+            glassraid.decode_png(oversized)
+        with self.assertRaisesRegex(glassraid.GlassRAIDError, "PNG too large"):
+            glassraid.open_cartridge(oversized)
+        with mock.patch.object(glassraid, "_io", return_value=oversized):
+            with self.assertRaisesRegex(glassraid.GlassRAIDError, "PNG too large"):
+                glassraid.cmd_info(type("Args", (), {"cartridge": "big.png"})())
+
+    def test_unpack_rejects_sym_dot_and_dir_file_case_collisions(self) -> None:
+        import io as _io_mod
+
+        def _make_pax(entries: list[tuple[str, bytes, bytes]]) -> bytes:
+            buf = _io_mod.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                for name, ttype, body in entries:
+                    ti = tarfile.TarInfo(name)
+                    ti.type = ttype
+                    ti.mode = 0o755 if ttype == tarfile.DIRTYPE else 0o644
+                    ti.size = 0 if ttype == tarfile.DIRTYPE else len(body)
+                    tf.addfile(ti, None if ttype == tarfile.DIRTYPE else _io_mod.BytesIO(body))
+            return zlib.compress(buf.getvalue())
+
+        ok_packed = _make_pax([("ok.txt", tarfile.REGTYPE, b"ok")])
+        with tempfile.TemporaryDirectory() as tmp:
+            real_empty = os.path.join(tmp, "empty_dir")
+            os.makedirs(real_empty)
+            sym = os.path.join(tmp, "sym")
+            try:
+                os.symlink(real_empty, sym, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                with self.assertRaises(glassraid.GlassRAIDError):
+                    glassraid.unpack_bytes(ok_packed, sym + "/.")
+                self.assertEqual(os.listdir(real_empty), [])
+
+            for label, entries in (
+                ("dir_then_file", [("Docs/", tarfile.DIRTYPE, b""), ("docs", tarfile.REGTYPE, b"x")]),
+                ("file_then_dir", [("docs", tarfile.REGTYPE, b"x"), ("Docs/", tarfile.DIRTYPE, b"")]),
+            ):
+                with self.subTest(case=label):
+                    out_dir = os.path.join(tmp, f"out_{label}")
+                    with self.assertRaisesRegex(glassraid.GlassRAIDError, "case-colliding tar path"):
+                        glassraid.unpack_bytes(_make_pax(entries), out_dir)
+                    self.assertFalse(os.path.lexists(out_dir))
+
+    def test_unpack_rejects_windows_console_device_names(self) -> None:
+        import io as _io_mod
+
+        for name in ("CONOUT$", "CONIN$", "conout$.txt"):
+            with self.subTest(name=name):
+                buf = _io_mod.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                    ti = tarfile.TarInfo(name)
+                    ti.type, ti.mode, ti.size = tarfile.REGTYPE, 0o644, 1
+                    tf.addfile(ti, _io_mod.BytesIO(b"x"))
+                packed = zlib.compress(buf.getvalue())
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = os.path.join(tmp, "out")
+                    with self.assertRaisesRegex(glassraid.GlassRAIDError, "unsafe tar path"):
+                        glassraid.unpack_bytes(packed, out_dir)
+                    self.assertFalse(os.path.lexists(out_dir))
+
+    def test_cmd_info_rejects_empty_map_string(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            os.makedirs(src)
+            with open(os.path.join(src, "a.txt"), "wb") as fh:
+                fh.write(b"hello")
+            cart = os.path.join(tmp, "cart.png")
+            with open(cart, "wb") as fh:
+                fh.write(glassraid.build_cartridge(src))
+            import io as _io_mod
+
+            with mock.patch("sys.stdout", _io_mod.StringIO()):
+                with self.assertRaises(glassraid.GlassRAIDError):
+                    glassraid.cmd_info(type("Args", (), {"cartridge": cart, "map": ""})())
+
+
 if __name__ == "__main__":
     unittest.main()

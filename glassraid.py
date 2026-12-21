@@ -4,7 +4,7 @@ import argparse, collections, hashlib, io, math, os, random, stat, struct, sys, 
 
 K, M, N, MAGIC, HDR_FMT, PNG_SIG = 178, 77, 255, b"GRD1", ">4sBBBBII", b"\x89PNG\r\n\x1a\n"
 MAX_RAW_BYTES, MAX_PACKED_BYTES, MAX_MEMBERS, _MT = 64 * 1024 * 1024, 8 * 1024 * 1024, 10000, {}
-_WIN_RES = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{i}" for p in ("COM", "LPT") for i in range(1, 10)}
+_WIN_RES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {f"{p}{i}" for p in ("COM", "LPT") for i in range(1, 10)}
 
 
 class GlassRAIDError(ValueError):
@@ -136,6 +136,7 @@ def _unfilter_row(ftype, scan, prev):
 
 def decode_png(data):
     """Decode an 8-bit grayscale PNG (filters 0..4), carving intact GRD1 rows on any container/header damage."""
+    _chk(len(data) <= MAX_RAW_BYTES, "PNG too large")
     pos, w, h, idats, bad_c = 8, 0, 0, [], False
     try:
         _chk(data[:8] == PNG_SIG, "not a PNG file")
@@ -146,7 +147,7 @@ def decode_png(data):
             if ctype == b"IHDR":
                 _chk(len(chunk) == 13 and _crc(ctype, chunk) == rcrc, "PNG chunk CRC mismatch")
                 nw, nh, *fmt = struct.unpack(">IIBBBBB", chunk)
-                # 4096-row cap blocks tiny-PNG row bombs; 64<<20 == MAX_RAW_BYTES.
+                # 4096-row cap blocks tiny-PNG row bombs. 64<<20 == MAX_RAW_BYTES.
                 _chk(not w and nw and 0 < nh <= 4096 and fmt == [8, 0, 0, 0, 0] and nh*(1+nw) <= 64<<20, "bad PNG IHDR")
                 w, h = nw, nh
             elif w and ctype == b"IDAT": idats.append(chunk)
@@ -178,7 +179,7 @@ def decode_png(data):
 
 
 def _zdec(data, limit, exact=False, forgive=False):
-    """Decompress zlib data up to limit; forgive=True tolerates corrupt trailer/tail on raw deflate."""
+    """Decompress zlib data up to limit. forgive=True tolerates corrupt trailer/tail on raw deflate."""
     raw = b""
     try:
         dec = zlib.decompressobj()
@@ -195,7 +196,7 @@ def _zdec(data, limit, exact=False, forgive=False):
     return out.ljust(limit, b"\x00")
 
 
-def _io(path, data=None, atomic=False, limit=None):
+def _io(path, data=None, atomic=False, limit=MAX_RAW_BYTES):
     """Read or write binary file data (optionally atomic with fsync), wrapping OSError into GlassRAIDError."""
     tmp = None
     try:
@@ -205,13 +206,12 @@ def _io(path, data=None, atomic=False, limit=None):
         mode = os.lstat(path).st_mode & 0o777 if os.path.isfile(path) and not os.path.islink(path) else None
         with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)), delete=False, buffering=0) as fh:
             tmp = fh.name
-            fh.write(data)
+            while data: data = data[fh.write(data):]
             os.fsync(fh.fileno())
         os.chmod(tmp, (0o644 if mode is None else mode) | (0o200 if os.name == "nt" else 0))
         os.replace(tmp, path)
     except OSError as exc:
-        if tmp and os.path.lexists(tmp):
-            os.unlink(tmp)
+        if tmp and os.path.lexists(tmp): os.unlink(tmp)
         raise GlassRAIDError(f"I/O error for {ascii(path)}") from exc
 
 
@@ -257,9 +257,9 @@ def unpack_bytes(packed, out_dir):
     """Validate and extract a zlib-compressed tar archive into an empty directory."""
     raw = _zdec(packed, MAX_RAW_BYTES)
     try:
-        _chk(out_dir and not (os.path.lexists(out_dir.rstrip("/\\") or out_dir) and (os.path.islink(
-             out_dir.rstrip("/\\") or out_dir) or not os.path.isdir(out_dir) or os.listdir(out_dir))), "bad out dir")
-        base_abs, plan, seen, total = os.path.abspath(out_dir), [], {"": True}, 0
+        _chk(out_dir and not (os.path.lexists(os.path.normpath(out_dir)) and (os.path.islink(
+             os.path.normpath(out_dir)) or not os.path.isdir(out_dir) or os.listdir(out_dir))), "bad out dir")
+        base_abs, plan, seen, ci, total = os.path.abspath(out_dir), [], {"": True}, {}, 0
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
             for m in tf:
                 is_dir, total = m.isdir(), total + m.size
@@ -271,6 +271,7 @@ def unpack_bytes(packed, out_dir):
                 dest, key = os.path.abspath(os.path.join(base_abs, *parts)), "/".join(parts)
                 _chk(os.path.commonpath([base_abs, dest]) == base_abs and dest != base_abs
                      and key not in seen and seen.get("/".join(parts[:-1])) is True, "colliding tar path", m.name)
+                _chk(ci.setdefault(key.lower(), is_dir) == is_dir, "case-colliding tar path", m.name)
                 seen[key], data = is_dir, (None if is_dir else tf.extractfile(m).read())
                 _chk(data is None or len(data) == m.size, "truncated tar member", m.name)
                 plan.append((dest, data))
@@ -335,8 +336,8 @@ def cmd_info(args):
     print(f"glassraid cartridge: {ascii(args.cartridge)} ({w}x{h} px, RS({k},{m}), stream_len={slen})\n"
           f"rows: {good}/{len(shards)} good, {len(shards) - good} bad\n"
           f"plate:  [{bar}] recoverable: {'yes' if good >= k and 32 < slen <= MAX_PACKED_BYTES + 32 else 'no'}")
-    if getattr(args, "map", None):
-        _chk(not os.path.lexists(args.map), "health map output already exists", args.map)
+    if getattr(args, "map", None) is not None:
+        _chk(args.map and not os.path.lexists(args.map), "invalid or existing health map", args.map)
         _io(args.map, encode_png([(b"\xff" if i < k else b"\xa0") * 64 if s is not None else b"\x00" * 64
                                   for i, s in enumerate(shards)]), atomic=True)
 
@@ -389,8 +390,7 @@ def main(argv=None):
             cnt, h, out = damage_png_bytes(_io(a.src), a.percent, a.contiguous, a.seed)
             _io(a.out, out, atomic=True)
             print(f"damaged {cnt}/{h} rows -> {ascii(a.out)}")
-        else:
-            {"unpack": cmd_unpack, "repair": cmd_repair, "info": cmd_info, "demo": cmd_demo}[a.cmd](a)
+        else: {"unpack": cmd_unpack, "repair": cmd_repair, "info": cmd_info, "demo": cmd_demo}[a.cmd](a)
         return 0
     except (GlassRAIDError, OSError, UnicodeError) as exc:
         print(f"error: {str(exc).encode('ascii', 'replace').decode('ascii')}", file=sys.stderr)
