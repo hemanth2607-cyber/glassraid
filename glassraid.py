@@ -145,7 +145,7 @@ def decode_png(data):
         if ctype == b"IHDR":
             _chk(len(chunk) == 13 and _crc(ctype, chunk) == rcrc, "PNG chunk CRC mismatch")
             nw, nh, *fmt = struct.unpack(">IIBBBBB", chunk)
-            _chk(not w and nw and nh and fmt == [8, 0, 0, 0, 0] and nh * (1 + nw) <= MAX_RAW_BYTES, "bad PNG IHDR")
+            _chk(not w and nw and 0 < nh <= 4096 and fmt == [8,0,0,0,0] and nh*(1+nw) <= MAX_RAW_BYTES, "bad PNG IHDR")
             w, h = nw, nh
         elif w and ctype == b"IDAT": idats.append(chunk)
         elif ctype == b"IEND": break

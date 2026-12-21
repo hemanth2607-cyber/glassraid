@@ -121,5 +121,21 @@ class TestBug2And3PackTargetGuards(unittest.TestCase):
                     self.assertFalse(os.path.lexists(os.path.join(dest, name if name.endswith(".png") else name + ".png")))
 
 
+class TestBug5PngHeightCap(unittest.TestCase):
+    """Bug 5: tiny PNG declaring millions of rows is rejected in IHDR before allocation."""
+
+    def test_tiny_png_with_huge_height_rejected_immediately(self) -> None:
+        ihdr = struct.pack(">IIBBBBB", 1, 10_000_000, 8, 0, 0, 0, 0)
+        idat = zlib.compress(b"\x00" * 32)
+        png = (
+            glassraid.PNG_SIG
+            + glassraid._png_chunk(b"IHDR", ihdr)
+            + glassraid._png_chunk(b"IDAT", idat)
+            + glassraid._png_chunk(b"IEND", b"")
+        )
+        with self.assertRaisesRegex(glassraid.GlassRAIDError, "bad PNG IHDR"):
+            glassraid.decode_png(png)
+
+
 if __name__ == "__main__":
     unittest.main()
