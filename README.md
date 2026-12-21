@@ -15,8 +15,10 @@
 
 <p>
   <a href="https://hemanth2607-cyber.github.io/glassraid-demo/"><strong>Try the live browser demo →</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://codespaces.new/hemanth2607-cyber/glassraid"><strong>Open in Codespaces ↗</strong></a>
   <br>
-  <sub>Runs unmodified <code>glassraid.py</code> locally via Pyodide WebAssembly in a separate repo — zero uploads, break &amp; repair the PNG in your browser.</sub>
+  <sub>Interactive <a href="https://github.com/hemanth2607-cyber/glassraid-demo">separate demo repo</a>: dual <code>xterm.js</code> terminals (Linux bash &amp; Windows PowerShell syntax), live Output + PNG thumbnails, type-only command guidebook, 7-step tour, and <code>python3</code> REPL running unmodified <code>glassraid.py</code> locally via Pyodide WebAssembly (zero uploads).</sub>
 </p>
 
 </div>
