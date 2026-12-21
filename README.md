@@ -14,6 +14,8 @@
 </p>
 
 <p>
+  <a href="https://youtu.be/QX_0h9vPDRA"><strong>Watch the 95-second explainer on YouTube ▶</strong></a>
+  &nbsp;·&nbsp;
   <a href="https://codespaces.new/hemanth2607-cyber/glassraid"><strong>Open in Codespaces ↗</strong></a>
 </p>
 
